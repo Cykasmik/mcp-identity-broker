@@ -45,14 +45,37 @@ npm run build && npm start      # or: npm run dev
 
 Config lives in `apps.yaml` — adding an app is a config entry, not code.
 
+## Caller authentication
+
+The broker never trusts a client-supplied user id. Every MCP call must carry the signed-in
+user's OIDC access token, which the broker verifies itself (signature against the issuer's
+published keys, issuer, expiry, and that it was issued to LibreChat). The user is identified
+by the token's `email` claim; `X-User-Id` is ignored for authorisation.
+
+Relay sockets accept LibreChat's own session token (HS256, `JWT_SECRET`) or the IdP token
+when LibreChat reuses OIDC tokens, and are bound to the same email. A tool call can therefore
+only ever be relayed to the browser of the person who made it.
+
+| Variable | Purpose |
+|---|---|
+| `OIDC_ISSUER` | Issuer URL, e.g. `https://sso.example.com/realms/main` |
+| `OIDC_CLIENT_ID` | LibreChat's client id (checked as `azp` / `aud`) |
+| `JWT_SECRET` | LibreChat's session-token secret, for relay sockets |
+| `APPS_CONFIG`, `PORT` | Config path (default `apps.yaml`), listen port (default 3080) |
+
+LibreChat must run with `OPENID_REUSE_TOKENS=true` and send the token (see
+`librechat.yaml.example`). Tested working on LibreChat v0.8.8-rc4; v0.8.7 does not forward
+the token on tool calls.
+
+Each call is logged as JSON with the verified user and tool; rejected calls log why, never the token.
+
 ## Before production
 
-- `src/server.ts` → `verifyLibreChatSession`: verify the LibreChat JWT and
-  return its user id. Must match `X-User-Id`.
-- `src/relay/hub.ts`: the dev fallback trusts `?userId=`; do not ship it.
-- Serve `frontend/relay-agent.js` from LibreChat and set `window.__BROKER_WS__`
-  and the session token.
+- Serve `frontend/relay-agent.js` from LibreChat and set `window.__BROKER_WS__` and the
+  session token. LibreChat does not expose its token to page scripts, so this needs a small
+  LibreChat change.
 - Merge `librechat.yaml.example` into your `librechat.yaml`.
+- Add per-user consent for each connector, and a host allowlist in `relay-agent.js`.
 
 ## Deliberately out of scope
 

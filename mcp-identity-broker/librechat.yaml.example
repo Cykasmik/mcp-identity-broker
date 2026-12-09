@@ -1,7 +1,9 @@
 # Add this under mcpServers in your librechat.yaml.
 #
-# - X-User-Id carries the signed-in user, so the broker knows who to act as and
-#   which relay socket to use.
+# - Authorization carries the signed-in user's OIDC access token. The broker verifies it and
+#   takes the user's identity from it. Requires OPENID_REUSE_TOKENS=true in LibreChat's .env,
+#   and LibreChat v0.8.8 or later (v0.8.7 does not forward it on tool calls).
+# - X-User-Id is informational only; the broker does not trust it.
 # - CONFLUENCE_PAT is a per-user variable: each user pastes their own Confluence
 #   Personal Access Token once. customUserVars keeps it per-user and excludes
 #   this server from app-level (shared) connections, so a user's PAT is always
@@ -12,6 +14,7 @@ mcpServers:
     type: streamable-http
     url: https://broker.internal.example.com/mcp
     headers:
+      Authorization: "Bearer {{LIBRECHAT_OPENID_ACCESS_TOKEN}}"
       X-User-Id: "{{LIBRECHAT_USER_ID}}"
       X-Confluence-PAT: "{{CONFLUENCE_PAT}}"
     customUserVars:
@@ -21,3 +24,8 @@ mcpServers:
         sensitive: true
     serverInstructions: true
     timeout: 30000
+
+# LibreChat blocks MCP servers on private addresses by default; allow the broker explicitly.
+mcpSettings:
+  allowedDomains:
+    - broker.internal.example.com

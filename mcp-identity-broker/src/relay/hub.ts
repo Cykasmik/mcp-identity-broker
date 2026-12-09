@@ -53,7 +53,7 @@ export class RelayHub {
   constructor(private readonly timeoutMs: number) {}
 
   /** Attach a /relay WebSocket endpoint to an existing HTTP server. */
-  attach(server: Server, path = "/relay", verify?: VerifyUser): void {
+  attach(server: Server, path: string, verify: VerifyUser): void {
     const wss = new WebSocketServer({ server, path });
     wss.on("connection", async (ws, req) => {
       const userId = await resolveUser(req, verify);
@@ -136,14 +136,15 @@ type VerifyUser = (token: string | undefined) => Promise<string | null> | string
 
 async function resolveUser(
   req: { url?: string; headers: Record<string, unknown> },
-  verify?: VerifyUser,
+  verify: VerifyUser,
 ): Promise<string | null> {
-  const url = new URL(req.url ?? "", "http://x");
-  const token = url.searchParams.get("token") ?? undefined;
-  // WIRE THIS to your LibreChat session: verify the JWT and return its user id.
-  // The default trusts a ?userId=... param and is for local dev ONLY.
-  if (verify) return verify(token);
-  return url.searchParams.get("userId");
+  // No unauthenticated fallback: the socket is bound to whoever the token proves.
+  const token = new URL(req.url ?? "", "http://x").searchParams.get("token") ?? undefined;
+  try {
+    return await verify(token);
+  } catch {
+    return null;
+  }
 }
 
 type ServerMessage = { type: "fetch"; id: string; request: RelayRequest };
