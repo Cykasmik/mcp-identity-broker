@@ -1,0 +1,23 @@
+# Add this under mcpServers in your librechat.yaml.
+#
+# - X-User-Id carries the signed-in user, so the broker knows who to act as and
+#   which relay socket to use.
+# - CONFLUENCE_PAT is a per-user variable: each user pastes their own Confluence
+#   Personal Access Token once. customUserVars keeps it per-user and excludes
+#   this server from app-level (shared) connections, so a user's PAT is always
+#   resolved at runtime and never shared.
+
+mcpServers:
+  identity-broker:
+    type: streamable-http
+    url: https://broker.internal.example.com/mcp
+    headers:
+      X-User-Id: "{{LIBRECHAT_USER_ID}}"
+      X-Confluence-PAT: "{{CONFLUENCE_PAT}}"
+    customUserVars:
+      CONFLUENCE_PAT:
+        title: "Confluence Personal Access Token"
+        description: "Create one in Confluence under your profile > Personal Access Tokens, then paste it here. It is used only to read as you."
+        sensitive: true
+    serverInstructions: true
+    timeout: 30000

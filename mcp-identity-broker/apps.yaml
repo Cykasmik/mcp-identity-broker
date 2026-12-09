@@ -1,0 +1,49 @@
+# One entry per app. Adding an app is a config change, not a code change.
+#
+# strategy decides how the broker becomes the user:
+#   confluence-pat : user's own Personal Access Token, passed per-call by LibreChat
+#   pki-relay      : bounce the call to the user's browser, which holds their Entrust cert
+#
+# Everything app-specific (paths, header names, quirks) lives here so the
+# adapters stay generic.
+
+apps:
+  confluence:
+    strategy: confluence-pat
+    baseUrl: https://confluence.internal.example.com
+    # LibreChat injects the user's PAT into this request header (see librechat.yaml.example).
+    patHeader: X-Confluence-PAT
+    search:
+      # CQL restricted to content the token's owner can see; permissions are enforced by Confluence.
+      path: /rest/api/content/search
+      cqlTemplate: 'text ~ "{query}" order by lastmodified desc'
+      limit: 15
+    fetch:
+      path: /rest/api/content/{id}?expand=body.storage,space,version
+
+  # Any app that authenticates with the user's Entrust browser cert.
+  # No baseUrl auth here — the credential IS the user's cert, presented by their browser.
+  records-portal:
+    strategy: pki-relay
+    baseUrl: https://records.internal.example.com
+    search:
+      path: /api/search?q={query}
+      method: GET
+    fetch:
+      path: /api/records/{id}
+      method: GET
+
+  # A Swagger/React app behind the same PKI gate. Same strategy, different endpoints.
+  claims-app:
+    strategy: pki-relay
+    baseUrl: https://claims.internal.example.com
+    search:
+      path: /v1/documents:search?term={query}
+      method: GET
+    fetch:
+      path: /v1/documents/{id}
+      method: GET
+
+relay:
+  # How long the broker waits for the user's browser to answer a parked call.
+  timeoutMs: 20000
