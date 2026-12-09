@@ -1,0 +1,4 @@
+# Scan what ships. harness/ holds test doubles with deliberately weak, fake credentials
+# (see SECURITY.md), which would bury real findings.
+paths-ignore:
+  - harness/**

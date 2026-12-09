@@ -229,6 +229,7 @@ for (const a of Object.values(config.apps)) {
   if (a.oauth && a.oauth.matchIdentity === false) relaxed.push(`${a.name}: oauth.matchIdentity is off (any account that signs in is accepted)`);
   if (a.baseUrl.startsWith("http:")) relaxed.push(`${a.name}: plain http (${a.baseUrl})`);
 }
+if ((process.env.VAULT_ADDR ?? "").startsWith("http:")) relaxed.push("VAULT_ADDR is plain http: Vault logins and key operations travel unencrypted");
 for (const r of relaxed) warn("security-relaxed", { setting: r });
 
 http.listen(port, () => log("started", { port, publicUrl, mcp: "/mcp", relay: "/relay", version: "0.5.0" }));

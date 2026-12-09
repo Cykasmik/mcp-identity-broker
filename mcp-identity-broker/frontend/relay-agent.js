@@ -18,7 +18,7 @@
 (function () {
   "use strict";
   if (window.__mcpBrokerAgent) return;
-  const VERSION = "2.3.0";
+  const VERSION = "2.3.1";
   const script = document.currentScript;
   const BROKER_WS = window.__BROKER_WS__ || (script && script.dataset.broker) || "";
   // Connect links are only ever opened on the broker's own origin.
@@ -83,7 +83,7 @@
 
   function viaExtension(id, request) {
     return new Promise((resolve) => {
-      const t = setTimeout(() => { extPending.delete(id); resolve({ error: { kind: "timeout", message: "The browser extension didn't answer in time." } }); }, request.timeoutMs + 25000);
+      const t = setTimeout(() => { extPending.delete(id); resolve({ error: { kind: "timeout", message: "The browser extension didn't answer in time." } }); }, clampMs(request.timeoutMs, 15000) + 25000);
       extPending.set(id, (r) => { clearTimeout(t); resolve(r); });
       window.postMessage({ source: "mcp-broker-page", type: "fetch", id, request }, location.origin);
     });
@@ -107,11 +107,13 @@
       return err("mixed_content", "Plain http:// app from an https:// page");
     if (request.method !== "GET" && request.method !== "POST") return err("blocked_host", "Only GET and declared read-only POST");
 
-    const headers = Object.assign({}, request.headers || {});
+    // A Headers object validates names and can't be steered into prototype properties.
+    const headers = new Headers();
+    for (const [k, v] of Object.entries(request.headers || {})) { try { headers.set(k, String(v)); } catch (_) { /* invalid header name */ } }
     let auditDropped = false;
     if (request.auditHeader) {
       const i = request.auditHeader.indexOf(":");
-      headers[request.auditHeader.slice(0, i).trim()] = request.auditHeader.slice(i + 1).trim();
+      try { headers.set(request.auditHeader.slice(0, i).trim(), request.auditHeader.slice(i + 1).trim()); } catch (_) { /* invalid */ }
     }
     const attempt = () => timedFetch(request.url, {
       method: request.method, headers, body: request.method === "POST" ? request.body : undefined,
@@ -126,7 +128,7 @@
       // A custom header forces a CORS preflight many legacy apps don't answer. Retry plain.
       if (request.auditHeader) {
         const name = request.auditHeader.split(":")[0].trim();
-        delete headers[name];
+        headers.delete(name);
         auditDropped = true;
         try { res = await attempt(); } catch (_) { res = null; }
       }
@@ -151,14 +153,17 @@
     }
   }
 
+  // Timeouts come from the broker; keep them within what the broker itself allows (120 s).
+  function clampMs(ms, fallback) { const n = Number(ms); return Number.isFinite(n) && n > 0 ? Math.min(n, 120000) : fallback; }
+
   function timedFetch(url, init, ms) {
     const c = new AbortController();
-    const t = setTimeout(() => c.abort(), ms || 15000);
+    const t = setTimeout(() => c.abort(), clampMs(ms, 15000));
     return fetch(url, Object.assign({}, init, { signal: c.signal })).finally(() => clearTimeout(t));
   }
 
   async function readBody(res, maxBytes) {
-    const headers = {};
+    const headers = Object.create(null); // app-chosen names can't touch the prototype
     res.headers.forEach((v, k) => { headers[k] = v; });
     const ct = headers["content-type"] || "";
     const declared = Number(headers["content-length"]);
