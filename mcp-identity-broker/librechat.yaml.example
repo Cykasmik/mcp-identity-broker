@@ -25,6 +25,10 @@ mcpServers:
     serverInstructions: true
     timeout: 30000
 
+# The relay agent must also be loaded on the LibreChat page (see README "Putting the relay
+# agent in LibreChat"): <script src="https://broker.internal.example.com/agent/relay-agent.js"
+# data-broker="wss://broker.internal.example.com/relay" defer></script>
+
 # LibreChat blocks MCP servers on private addresses by default; allow the broker explicitly.
 mcpSettings:
   allowedDomains:

@@ -10,3 +10,13 @@ kerb       https://kerb.internal.test:8443/api/search?q=roadmap
 session    https://session.internal.test:8443/api/items
 html       https://html.internal.test:8443/
 missing    https://nothere.internal.test:8443/
+soap       https://xml.internal.test:8443/Document.asmx/Get?id=00042
+pdf        https://pdf.internal.test:8443/files/F-1.pdf
+ratelimit  https://ratelimit.internal.test:8443/api/search?q=x
+ie         https://ie.internal.test:8443/
+signalr    https://signalr.internal.test:8443/board
+smlogin    https://smlogin.internal.test:8443/api/search?q=x
+renego     https://renego.internal.test:8444/secure/search?q=x
+optcert    https://optcert.internal.test:8445/api/search?q=x
+plain      http://plain.internal.test:8080/api/search?q=x
+spnego     https://spnego.internal.test/api/search.cgi

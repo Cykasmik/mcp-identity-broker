@@ -1,49 +1,77 @@
 # One entry per app. Adding an app is a config change, not a code change.
+# Full reference: README.md "apps.yaml reference". Unknown keys are rejected at startup.
 #
-# strategy decides how the broker becomes the user:
-#   confluence-pat : user's own Personal Access Token, passed per-call by LibreChat
-#   pki-relay      : bounce the call to the user's browser, which holds their Entrust cert
-#
-# Everything app-specific (paths, header names, quirks) lives here so the
-# adapters stay generic.
+# strategy decides how the broker becomes the person:
+#   user-token : the person's own token (PAT, API key), passed per call by LibreChat (customUserVars)
+#   pki-relay  : the person's own browser makes the request, presenting their certificate,
+#                SSO cookie or Windows login; optionally through the broker extension
 
 apps:
   confluence:
-    strategy: confluence-pat
+    title: Confluence
+    strategy: user-token
     baseUrl: https://confluence.internal.example.com
-    # LibreChat injects the user's PAT into this request header (see librechat.yaml.example).
-    patHeader: X-Confluence-PAT
+    token: { from: X-Confluence-PAT }          # request header LibreChat fills (see librechat.yaml.example)
     search:
-      # CQL restricted to content the token's owner can see; permissions are enforced by Confluence.
-      path: /rest/api/content/search
+      # /rest/api/search is the endpoint that returns excerpts; permissions are enforced by Confluence.
+      path: "/rest/api/search?cql={cql}&limit={limit}"
       cqlTemplate: 'text ~ "{query}" order by lastmodified desc'
       limit: 15
+      response: { list: results, id: content.id, title: title, snippet: excerpt, url: url }
     fetch:
-      path: /rest/api/content/{id}?expand=body.storage,space,version
+      path: "/rest/api/content/{id}?expand=body.storage,space,version"
+      response: { title: title, url: _links.webui, content: body.storage.value, contentFormat: html }
 
-  # Any app that authenticates with the user's Entrust browser cert.
-  # No baseUrl auth here — the credential IS the user's cert, presented by their browser.
+  # A JSON API behind the person's client certificate.
   records-portal:
+    title: Records portal
     strategy: pki-relay
     baseUrl: https://records.internal.example.com
-    search:
-      path: /api/search?q={query}
-      method: GET
-    fetch:
-      path: /api/records/{id}
-      method: GET
+    search: { path: "/api/search?q={query}" }
+    fetch: { path: "/api/records/{id}", response: { content: body } }
 
-  # A Swagger/React app behind the same PKI gate. Same strategy, different endpoints.
-  claims-app:
+  # Content Manager-style API: an unusual shape, mapped explicitly.
+  content-manager:
+    title: Content Manager
     strategy: pki-relay
-    baseUrl: https://claims.internal.example.com
+    baseUrl: https://cm.internal.example.com
     search:
-      path: /v1/documents:search?term={query}
-      method: GET
+      path: "/ServiceAPI/Record?q=anyWord:{query}&properties=RecordTitle,RecordNumber&format=json"
+      response: { list: Results, id: Uri, title: RecordTitle.Value, snippet: RecordNumber.Value }
     fetch:
-      path: /v1/documents/{id}
-      method: GET
+      path: "/ServiceAPI/Record/{id}?properties=RecordTitle,RecordNumber&format=json"
+      response: { title: Results.0.RecordTitle.Value }
+
+  # A SOAP service whose search is a POST. POSTs must be declared read-only.
+  asset-register:
+    title: Asset register
+    strategy: pki-relay
+    baseUrl: https://assets.internal.example.com
+    relay: extension                            # app doesn't allow CORS: only the extension can read it
+    search:
+      path: /Search.asmx
+      method: POST
+      readOnly: true
+      contentType: text/xml; charset=utf-8
+      headers: { SOAPAction: '"urn:assets/Search"' }
+      body: '<soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/"><soap:Body><Search xmlns="urn:assets"><Term>{query}</Term></Search></soap:Body></soap:Envelope>'
+      response: { list: Envelope.Body.SearchResponse.SearchResult.Doc, id: "@id", title: Title }
+    fetch: { path: "/Document.asmx/Get?id={id}", response: { title: Document.Title, content: Document.Body } }
+
+  # A web UI with no API: read the HTML with CSS selectors.
+  depot-portal:
+    title: Depot portal
+    strategy: pki-relay
+    baseUrl: https://portal.internal.example.com
+    loginUrl: https://portal.internal.example.com/login    # where the extension renews an expired SSO session
+    timeoutMs: 20000
+    search: { path: "/search?q={query}", format: html, response: { list: tr.hit, id: "a@href", title: a, snippet: .sum } }
+    fetch: { path: "/doc/{id}", format: html }
 
 relay:
-  # How long the broker waits for the user's browser to answer a parked call.
-  timeoutMs: 20000
+  timeoutMs: 20000          # how long the broker waits for the person's browser
+
+consent:
+  required: true            # each person approves each connector in LibreChat before first use
+  days: 30
+  store: data/grants.json

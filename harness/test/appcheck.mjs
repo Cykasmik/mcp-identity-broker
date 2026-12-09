@@ -8,7 +8,7 @@ const ctx = await chromium.launchPersistentContext(`${home}/profile`, { channel:
 const page = ctx.pages()[0];
 const html = readFileSync("/appcheck/appcheck.html", "utf8");
 const targets = readFileSync("/targets.txt", "utf8");
-for (const [label, go] of [["served from LibreChat's address", async () => { await page.goto("http://librechat.internal.test:3080/"); await page.setContent(html); }],
+for (const [label, go] of [["served from LibreChat's address", async () => { await page.goto(process.env.PAGE_ORIGIN || "http://librechat.internal.test:3080/"); await page.setContent(html); }],
                            ["opened as a local file", async () => { await page.goto("file:///appcheck/appcheck.html"); }]]) {
   await go();
   await page.fill("#urls", targets);
