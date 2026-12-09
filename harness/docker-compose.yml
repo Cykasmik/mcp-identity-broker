@@ -1,0 +1,36 @@
+name: mcp-broker-test
+x-node: &node
+  image: node:22-alpine
+  restart: "no"
+services:
+  broker:
+    build: { context: ../mcp-identity-broker, dockerfile: ../harness/Dockerfile.broker }
+    environment: { APPS_CONFIG: /config/apps.test.yaml, JWT_SECRET: stage1-test-secret, PORT: "3080" }
+    volumes: ["./apps.test.yaml:/config/apps.test.yaml:ro"]
+    networks: { lab: { aliases: [broker.internal.test] } }
+  confluence:
+    <<: *node
+    command: node /srv/server.js
+    volumes: ["./sim-confluence:/srv:ro"]
+    networks: { lab: { aliases: [confluence.internal.test] } }
+  pkiapps:
+    <<: *node
+    command: node /srv/server.js
+    environment: { LIBRECHAT_ORIGIN: "http://librechat.internal.test:3080,https://chat.lab.test" }
+    volumes: ["./sim-pki-app:/srv:ro", "./certs:/certs:ro"]
+    networks: { lab: { aliases: [records.internal.test, claims.internal.test, nocors.internal.test, strict.internal.test, cm9.internal.test, saml.internal.test, oidc.internal.test, kerb.internal.test, session.internal.test, html.internal.test, pkiapps.internal.test] } }
+  shim:
+    <<: *node
+    command: node /srv/server.js
+    environment: { BROKER_WS: "ws://broker.internal.test:3080/relay" }
+    volumes: ["./shim:/srv:ro", "../mcp-identity-broker/frontend:/frontend:ro"]
+    networks: { lab: { aliases: [librechat.internal.test] } }
+  tester:
+    profiles: [test]
+    build: { context: ., dockerfile: Dockerfile.tester }
+    environment: { JWT_SECRET: stage1-test-secret }
+    volumes: ["./test/run.mjs:/test/run.mjs:ro", "./certs:/certs:ro"]
+    networks: [lab]
+    shm_size: 1gb
+networks:
+  lab: { internal: true }

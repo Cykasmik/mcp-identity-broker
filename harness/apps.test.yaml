@@ -1,0 +1,39 @@
+# Test copy of apps.yaml: same shape and endpoints, pointed at the simulators.
+apps:
+  confluence:
+    strategy: confluence-pat
+    baseUrl: http://confluence.internal.test:8090
+    patHeader: X-Confluence-PAT
+    search:
+      path: /rest/api/content/search
+      cqlTemplate: 'text ~ "{query}" order by lastmodified desc'
+      limit: 15
+    fetch:
+      path: /rest/api/content/{id}?expand=body.storage,space,version
+  records-portal:
+    strategy: pki-relay
+    baseUrl: https://records.internal.test:8443
+    search: { path: "/api/search?q={query}", method: GET }
+    fetch: { path: "/api/records/{id}", method: GET }
+  claims-app:
+    strategy: pki-relay
+    baseUrl: https://claims.internal.test:8443
+    search: { path: "/v1/documents:search?term={query}", method: GET }
+    fetch: { path: "/v1/documents/{id}", method: GET }
+  nocors-app:
+    strategy: pki-relay
+    baseUrl: https://nocors.internal.test:8443
+    search: { path: "/api/search?q={query}", method: GET }
+    fetch: { path: "/api/records/{id}", method: GET }
+  strict-app:
+    strategy: pki-relay
+    baseUrl: https://strict.internal.test:8443
+    search: { path: "/api/search?q={query}", method: GET }
+    fetch: { path: "/api/records/{id}", method: GET }
+  content-manager:
+    strategy: pki-relay
+    baseUrl: https://cm9.internal.test:8443
+    search: { path: "/ServiceAPI/Record?q=anyWord:{query}&properties=RecordTitle,RecordNumber&format=json", method: GET }
+    fetch: { path: "/ServiceAPI/Record/{id}?properties=RecordTitle,RecordNumber&format=json", method: GET }
+relay:
+  timeoutMs: 8000

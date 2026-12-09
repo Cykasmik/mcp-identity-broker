@@ -1,0 +1,39 @@
+services:
+  mongo:
+    image: mongo:7
+    command: mongod --noauth --quiet
+    networks: [lab]
+  simllm:
+    image: node:22-alpine
+    command: node /srv/server.js
+    volumes: ["./sim-llm:/srv:ro"]
+    networks: { lab: { aliases: [simllm.lab.test] } }
+  librechat:
+    image: ghcr.io/danny-avila/librechat:latest
+    depends_on: [mongo]
+    environment:
+      HOST: 0.0.0.0
+      PORT: "3080"
+      MONGO_URI: mongodb://mongo:27017/LibreChat
+      DOMAIN_CLIENT: https://chat.lab.test
+      DOMAIN_SERVER: https://chat.lab.test
+      TRUST_PROXY: "1"
+      JWT_SECRET: stage1-test-secret
+      JWT_REFRESH_SECRET: stage2-refresh-secret
+      CREDS_KEY: f34be427ebb29de8d88c107a71546019685ed8b241d8f2ed00c3df97ad2566f0
+      CREDS_IV: e2341419ec3dd3d19b13a1a87fafcbfb
+      ALLOW_REGISTRATION: "true"
+      ALLOW_EMAIL_LOGIN: "true"
+      ALLOW_UNVERIFIED_EMAIL_LOGIN: "true"
+      SEARCH: "false"
+      NODE_EXTRA_CA_CERTS: /certs/ca.crt
+      CONFIG_PATH: /app/librechat.yaml
+    volumes: ["./stage2/librechat.yaml:/app/librechat.yaml:ro", "./certs/ca.crt:/certs/ca.crt:ro"]
+    networks: [lab]
+  edge:
+    image: nginx:alpine
+    volumes: ["./stage2/nginx.conf:/etc/nginx/nginx.conf:ro", "./certs:/certs:ro"]
+    networks: { lab: { aliases: [chat.lab.test, broker.lab.test] } }
+  tester:
+    environment: { NODE_EXTRA_CA_CERTS: /certs/ca.crt }
+    volumes: ["./test:/test/t:ro", "./out:/out", "../mcp-identity-broker/frontend:/frontend:ro"]

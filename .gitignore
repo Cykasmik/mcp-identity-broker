@@ -1,0 +1,10 @@
+# Generated simulated PKI (run harness/gen-certs.sh)
+harness/certs/
+# Test output, logs, build artefacts
+harness/out/
+harness/*.log
+harness/server.ts.orig
+node_modules/
+dist/
+*.zip
+appcheck-results/

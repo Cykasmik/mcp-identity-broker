@@ -1,0 +1,33 @@
+services:
+  keycloak:
+    image: quay.io/keycloak/keycloak:latest
+    command: >
+      start-dev --import-realm --hostname=https://sso.internal.test:8443 --http-enabled=false --https-port=8443
+      --https-certificate-file=/certs/kc.crt --https-certificate-key-file=/certs/kc.key
+      --https-client-auth=request --truststore-paths=/certs/ca.crt
+    environment: { KC_BOOTSTRAP_ADMIN_USERNAME: admin, KC_BOOTSTRAP_ADMIN_PASSWORD: admin-lab }
+    volumes: ["./stage3/lab-realm.json:/opt/keycloak/data/import/lab-realm.json:ro", "./certs:/certs:ro"]
+    networks: { lab: { aliases: [sso.internal.test] } }
+  broker:
+    environment:
+      OIDC_ISSUER: https://sso.internal.test:8443/realms/lab
+      OIDC_CLIENT_ID: librechat
+      NODE_EXTRA_CA_CERTS: /certs/ca.crt
+    volumes: ["./certs/ca.crt:/certs/ca.crt:ro"]
+  librechat:
+    image: ghcr.io/danny-avila/librechat:${LIBRECHAT_TAG:-v0.8.8-rc4}
+    volumes: ["./stage3/librechat.yaml:/app/librechat.yaml:ro"]
+    depends_on: [mongo, keycloak]
+    environment:
+      ALLOW_SOCIAL_LOGIN: "true"
+      ALLOW_SOCIAL_REGISTRATION: "true"
+      ALLOW_EMAIL_LOGIN: "false"
+      ALLOW_REGISTRATION: "false"
+      OPENID_ISSUER: https://sso.internal.test:8443/realms/lab
+      OPENID_CLIENT_ID: librechat
+      OPENID_CLIENT_SECRET: librechat-lab-secret
+      OPENID_SESSION_SECRET: stage3-openid-session-secret
+      OPENID_SCOPE: "openid profile email"
+      OPENID_CALLBACK_URL: /oauth/openid/callback
+      OPENID_BUTTON_LABEL: "Sign in with Keycloak SSO"
+      OPENID_REUSE_TOKENS: "${OPENID_REUSE_TOKENS:-true}"

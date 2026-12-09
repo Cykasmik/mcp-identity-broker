@@ -1,0 +1,12 @@
+# name  url   (simulated apps in the harness)
+records    https://records.internal.test:8443/api/search?q=roadmap
+claims     https://claims.internal.test:8443/v1/documents:search?term=roadmap
+cm9        https://cm9.internal.test:8443/ServiceAPI/Record?q=anyWord:roadmap&properties=RecordTitle,RecordNumber&format=json
+nocors     https://nocors.internal.test:8443/api/search?q=roadmap
+strict     https://strict.internal.test:8443/api/search?q=roadmap
+saml       https://saml.internal.test:8443/api/search?q=roadmap
+oidc       https://oidc.internal.test:8443/api/search?q=roadmap
+kerb       https://kerb.internal.test:8443/api/search?q=roadmap
+session    https://session.internal.test:8443/api/items
+html       https://html.internal.test:8443/
+missing    https://nothere.internal.test:8443/

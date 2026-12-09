@@ -1,0 +1,30 @@
+version: 1.2.8
+cache: true
+mcpSettings:
+  allowedDomains:
+    - broker.lab.test
+endpoints:
+  custom:
+    - name: "SimLLM"
+      apiKey: "sim-key"
+      baseURL: "http://simllm.lab.test:8000/v1"
+      models:
+        default: ["sim-llm"]
+        fetch: false
+      titleConvo: false
+      modelDisplayLabel: "SimLLM"
+# Below is librechat.yaml.example from the broker, with only the URL changed.
+mcpServers:
+  identity-broker:
+    type: streamable-http
+    url: https://broker.lab.test/mcp
+    headers:
+      X-User-Id: "{{LIBRECHAT_USER_ID}}"
+      X-Confluence-PAT: "{{CONFLUENCE_PAT}}"
+    customUserVars:
+      CONFLUENCE_PAT:
+        title: "Confluence Personal Access Token"
+        description: "Create one in Confluence under your profile > Personal Access Tokens, then paste it here. It is used only to read as you."
+        sensitive: true
+    serverInstructions: true
+    timeout: 30000

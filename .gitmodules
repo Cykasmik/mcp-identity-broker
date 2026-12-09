@@ -1,0 +1,3 @@
+[submodule "appcheck"]
+	path = appcheck
+	url = https://github.com/Cykasmik/appcheck.git

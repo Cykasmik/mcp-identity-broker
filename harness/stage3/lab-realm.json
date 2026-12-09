@@ -1,0 +1,43 @@
+{
+ "realm": "lab",
+ "enabled": true,
+ "sslRequired": "all",
+ "users": [
+  {
+   "username": "alice",
+   "email": "alice@lab.test",
+   "firstName": "Alice",
+   "lastName": "Lab",
+   "enabled": true,
+   "emailVerified": true
+  },
+  {
+   "username": "bob",
+   "email": "bob@lab.test",
+   "firstName": "Bob",
+   "lastName": "Lab",
+   "enabled": true,
+   "emailVerified": true
+  }
+ ],
+ "clients": [
+  {
+   "clientId": "librechat",
+   "enabled": true,
+   "protocol": "openid-connect",
+   "publicClient": false,
+   "secret": "librechat-lab-secret",
+   "standardFlowEnabled": true,
+   "directAccessGrantsEnabled": false,
+   "redirectUris": [
+    "https://chat.lab.test/oauth/openid/callback"
+   ],
+   "webOrigins": [
+    "https://chat.lab.test"
+   ],
+   "attributes": {
+    "post.logout.redirect.uris": "https://chat.lab.test/*"
+   }
+  }
+ ]
+}
