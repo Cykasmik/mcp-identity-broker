@@ -1,6 +1,7 @@
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import type { AppConfig } from "./config.js";
+import { log } from "./log.js";
 
 /**
  * Per-person, per-connector consent. A grant can only be created by a click in the person's
@@ -32,13 +33,13 @@ export class ConsentStore {
       expires: new Date(Date.now() + (allow ? d : 1) * 86400_000).toISOString(),
     };
     this.save();
-    console.log(JSON.stringify({ at: new Date().toISOString(), event: "consent", user, app, decision: allow ? "allow" : "deny", days: allow ? d : 1 }));
+    log("consent", { user, app, decision: allow ? "allow" : "deny", days: allow ? d : 1 });
   }
 
   revoke(user: string, app: string): void {
     if (this.data[user]) delete this.data[user][app];
     this.save();
-    console.log(JSON.stringify({ at: new Date().toISOString(), event: "consent-revoke", user, app }));
+    log("consent-revoke", { user, app });
   }
 
   state(user: string) {

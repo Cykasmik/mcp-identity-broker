@@ -51,6 +51,7 @@ Adding an app is a config entry in `apps.yaml`, not code: sign-in, paths, respon
 | Path | What it is |
 |---|---|
 | [`mcp-identity-broker/`](mcp-identity-broker/) | The broker: TypeScript MCP server, generic adapter, consent, browser relay, `relay-agent.js`, and the MV3 browser extension |
+| [`deploy/base/`](deploy/base/) | Kustomize base for OpenShift: Deployment (any UID, read-only root filesystem, probes), Service, Route, PVC, NetworkPolicy |
 | [`harness/`](harness/) | A complete simulated environment and test suites: LibreChat, Keycloak SSO with certificate login, a Kerberos KDC, HashiCorp Vault as the KMS, a two-tier PKI with CRLs and OCSP, a simulated PingFederate, PingAccess-style and TLS-terminating gateways, chained proxies, simulated Confluence, Jira and 30-odd awkward legacy apps, a scripted LLM |
 | [`appcheck/`](https://github.com/Cykasmik/appcheck) | Submodule: [appcheck](https://github.com/Cykasmik/appcheck), which tells you whether a real app will work, and what to ask its owner for |
 
@@ -64,8 +65,9 @@ Everything below ran against **simulated** paid and internal systems: a stand-in
 | **Attacks:** no token, spoofed `X-User-Id`, forged signature, `alg=none`, wrong token type, `?userId=` on the relay, expired token | ✅ 7 of 7 refused |
 | **Stage 4: edge cases** with real Keycloak tokens and Chromium: consent (one dialog, per-person, decline, the model can't approve), user tokens (missing, revoked), CORS vs unreachable, audit header fallback, paging, 429 retry, timeouts, size limits, SOAP read-only POST, PDF, HTML scraping, IE mode, SignalR, SiteMinder, SAML, real Kerberos/SPNEGO, IIS renegotiation under TLS 1.3, optional certs, two certs per person, mixed content, session-cookie apps, offline browser, and the extension (CORS-free, http, silent SSO renewal, refuses unlisted hosts and undeclared POSTs) | ✅ 52 of 52 |
 | **Stage 5: every sign-in method, best to worst:** token exchange and on-behalf-of with no prompt; OAuth 2.1 with PAR, DPoP and `private_key_jwt`; someone else's sign-in link refused; classic OAuth with rotating refresh; certificate-bound tokens; step-up to TOTP and a passkey; Basic, Digest, form and API-key logins, a proxied app; SharePoint digest, WebForms viewstate, XSRF cookies, an app's own MFA page, a single-page app's own token; consent revocation revokes the grant | ✅ 53 of 53 |
-| **Stage 6: agents, MCP authorization, PKI and keys:** audience/scope checks and RFC 9728 metadata on the broker; actor tokens and the person-plus-agent intersection; per-agent allowlists; incremental scope; public client, device code, CIBA to a phone; per-request approval in the tab and on the phone; a PingAccess-style gateway ignoring a forged identity header; revoked server certificate (CRL); a 2012-era OAuth server and the password grant; two proxies in a row; SPIFFE SVID rotation without restart; TLS-terminating gateway with chain + OCSP; Keycloak signing-key rotation; Vault Transit envelope encryption and signing-key rotation, pre-published in the broker's JWKS | ✅ 47 of 47 |
-| **Unit:** encoding, JSON/XML/HTML/PDF mapping, gateway fingerprints, error classification, vault sealing, OAuth response repair, key signers, token verification (rotation, algorithms, audience, scope) | ✅ 48 of 48 |
+| **Stage 6: agents, MCP authorization, PKI and keys:** audience/scope checks and RFC 9728 metadata on the broker; agents proven by a key (a claimed agent name without it is ignored, a wrong key refused); actor tokens and the person-plus-agent intersection; per-agent allowlists; incremental scope; public client, device code, CIBA to a phone; per-request approval in the tab and on the phone; a PingAccess-style gateway ignoring a forged identity header; revoked server certificate (CRL); a 2012-era OAuth server and the password grant; two proxies in a row; SPIFFE SVID rotation without restart; TLS-terminating gateway with chain + OCSP; Keycloak signing-key rotation; Vault Transit envelope encryption and signing-key rotation, pre-published in the broker's JWKS | ✅ 48 of 48 |
+| **Offline, OpenShift-style:** the production image as an arbitrary UID with a read-only root filesystem and no network; probes, metadata and the page agent answer; a relay socket from another origin is refused; SIGTERM shuts down cleanly; no attempt to reach any host the config doesn't name; no secrets in the logs | ✅ 7 of 7 (every push, in CI) |
+| **Unit:** encoding, JSON/XML/HTML/PDF mapping, gateway fingerprints, error classification, vault sealing, OAuth response repair, key signers, token verification (rotation, algorithms, audience, scope, `email_verified`), agent keys, log redaction | ✅ 57 of 57 |
 | [appcheck](https://github.com/Cykasmik/appcheck) against all 21 simulated apps | ✅ correct verdicts on RHEL 9 (bash), PowerShell 7 and Chromium |
 
 ## Known gaps
@@ -99,11 +101,15 @@ See [`harness/README.md`](harness/README.md) for each stage and what it proves.
 
 ## Security notes
 
+- Runs on OpenShift and in disconnected networks: UBI image built from mirrors, any UID, read-only root filesystem, and no outbound calls except to the systems its config names (checked in CI with the network off).
 - Read-only: the broker exposes `search` and `fetch` only. POST is allowed only for endpoints declared `readOnly: true` (searches over POST, SOAP), and the extension enforces the same list.
 - Requests can't leave an app's configured origin: ids and "next" links pointing elsewhere are refused.
 - Consent is per person and per connector, can only be given in the person's own LibreChat tab, and expires. Apps can also require approval of each request, with a code shown in the tab or on the phone.
 - Every MCP call carries the person's own OIDC token, verified by the broker (signature, issuer, expiry, client, and the broker's audience and scope). A client-supplied user id is never trusted.
-- Agents are named by LibreChat's server config, never by the model; an unknown agent is refused, and each agent has its own app allowlist.
+- Agents are proven by a key from LibreChat's environment, never named by the model or the caller; without a key a call acts as the least-trusted agent, and each agent has its own app allowlist.
+- The relay socket only accepts LibreChat's page (Origin check), and the token travels in the first message, not the URL.
+- Every protection is on by default; for a legacy system that can't meet one it can be relaxed per app or identity provider, and every relaxation is logged at startup.
+- Logs are JSON lines through one redacting module: no tokens, secrets, cookies or URL query strings.
 - What the broker keeps: OAuth grants and app passwords, sealed per person and app (AES-256-GCM), with the data key optionally held only wrapped by a KMS. Personal tokens arrive per call from LibreChat, and certificates and Kerberos tickets never leave the person's machine. Its signing keys can live in the KMS, never in broker memory.
 - Sign-in links are single-use, short-lived and bound to the person; the account that signs in must be the person's, so nobody can connect their account into someone else's identity.
 - All certificates, keys and secrets in the harness are throwaway test values for the simulated lab.

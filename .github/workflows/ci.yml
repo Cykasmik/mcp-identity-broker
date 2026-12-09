@@ -1,0 +1,43 @@
+# Quick checks on every push and pull request. The full live harness runs nightly (live.yml).
+name: ci
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: mcp-identity-broker
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: mcp-identity-broker/package-lock.json
+      - run: npm ci --no-audit --no-fund
+      - name: Typecheck
+        run: npm run typecheck
+      - name: Lint (includes the no-console rule that keeps logs redacted)
+        run: npm run lint
+      - name: Known vulnerabilities in runtime dependencies
+        run: npm audit --omit=dev --audit-level=high
+      - name: No outside hosts in shipped code (disconnected networks)
+        run: ../harness/offline/static-scan.sh
+      - name: OpenShift deployment base renders
+        run: kubectl kustomize ../deploy/base > /dev/null
+      - name: Build the production image
+        run: docker build -t mcp-identity-broker:dev .
+      - name: Unit tests (inside the production image)
+        run: docker run --rm -e BROKER_VAULT_KMS= -v "$PWD/../harness/test:/t:ro" --entrypoint node mcp-identity-broker:dev /t/unit.mjs
+      - name: Offline smoke test (arbitrary UID, read-only root, no network, no call-outs)
+        run: ../harness/offline/smoke.sh mcp-identity-broker:dev

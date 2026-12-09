@@ -47,9 +47,11 @@ to the next one the app allows, telling the person exactly what to do when only 
    that the token names the broker in `aud` and carries `BROKER_REQUIRED_SCOPES`) and identifies
    the person by email. A token that fails gets a 401 or 403 whose `WWW-Authenticate` header points
    at the broker's RFC 9728 metadata (`/.well-known/oauth-protected-resource/mcp`).
-2. **Agent.** The acting AI agent comes from the `X-Agent-Id` header LibreChat sets per MCP server
-   entry (or the token's `act` claim, or `agents.default`). An unknown agent is refused. A call
-   reaches an app only if the person **and** the agent may use it.
+2. **Agent.** The acting AI agent is proven by the key LibreChat sends per MCP server entry
+   (`X-Agent-Key`, from LibreChat's own environment), or by the IdP's `act` claim. Without either,
+   the call acts as `agents.default`, the least-trusted agent; a name claimed in `X-Agent-Id` is
+   ignored, and a wrong key is refused. A call reaches an app only if the person **and** the agent
+   may use it.
 3. **Consent.** Connectors the person hasn't approved are skipped and a single approval dialog
    opens in their LibreChat tab. Approvals can only be made there, over their authenticated relay socket.
    Apps with `approval.per: request` also ask before **every** call: a dialog in the person's
@@ -140,9 +142,14 @@ npm run build && npm start
 | `OIDC_ISSUER` | Issuer URL, e.g. `https://sso.example.com/realms/main` |
 | `OIDC_CLIENT_ID` | LibreChat's client id, checked as `azp` / `aud`. Comma-separate several |
 | `JWT_SECRET` | LibreChat's session-token secret, for relay sockets |
+| `RELAY_ALLOWED_ORIGINS` | Pages allowed to open the relay socket, comma-separated (LibreChat's origin, e.g. `https://chat.example.com`). Overrides `relay.allowedOrigins`; required for the relay to work |
+| `OIDC_EMAIL_VERIFIED` | `require` (default): when the person is identified by email, the token must say `email_verified: true`. `if-present`: refused only when it says false (ADFS and many older IdPs never send it). `off`. Per issuer: `require,https://adfs.example.com/adfs=if-present` |
+| *agent keys* | One secret per agent, named by `agents.list.<agent>.keyEnv`; the same value goes in LibreChat's environment |
 | `APPS_CONFIG` | Config path (default `apps.yaml`) |
 | `CONSENT_STORE` | Overrides `consent.store` |
-| `PORT` | Listen port (default 3080) |
+| `PORT` | Listen port (default 3080; 8080 in the container image) |
+| `LOG_LEVEL` | `info` (default), `debug` (adds redacted stack traces), `warn`, `error` |
+| `SHUTDOWN_GRACE_SEC` | On SIGTERM, how long to wait for requests and token refreshes in flight (default 20) |
 | `NODE_EXTRA_CA_CERTS` | Internal CA bundle, for direct apps and sign-in servers on an internal CA |
 | `BROKER_PUBLIC_URL` | Where people's browsers reach the broker (OAuth callback `…/oauth/callback`, connect pages). Overrides `publicUrl` |
 | `BROKER_VAULT_KEY` | Secret for the vault holding OAuth grants and app passwords (AES-256-GCM). Without it they're kept in memory only and people reconnect after a restart |
@@ -166,6 +173,27 @@ broker uses. Token exchange needs the sign-in server to trust LibreChat's IdP (K
 token exchange on the broker's client, and the broker's client in the subject token's audience;
 Entra: an on-behalf-of app registration; PingFederate: a token exchange processor policy).
 
+## Deploying on OpenShift (including disconnected networks)
+
+- **Image:** `Dockerfile` builds on Red Hat UBI (`BUILDER_IMAGE` / `RUNTIME_IMAGE` build args point at
+  your mirror registry; `NPM_REGISTRY` at your npm mirror). Dependencies come only from
+  `package-lock.json`, and nothing is downloaded at run time. It runs as any UID in group 0 with a
+  read-only root filesystem; the only writable path is `/var/lib/broker` (the vault and consents).
+- **Manifests:** [`../deploy/base`](../deploy/base) is a Kustomize base (Deployment, Service, Route,
+  PVC, NetworkPolicy, ConfigMaps) to add to the overlay you already use for LibreChat. Secrets
+  (`JWT_SECRET`, `BROKER_VAULT_KEY`, agent keys, client secrets, private keys) are referenced, never
+  generated.
+- **Probes:** `/healthz` (liveness) and `/readyz` (readiness: fails while shutting down, or when the
+  data volume isn't writable).
+- **Shutdown:** on SIGTERM the broker stops taking work, closes relay sockets (the page agent
+  reconnects), and waits up to `SHUTDOWN_GRACE_SEC` for requests and token refreshes in flight, so a
+  rotated refresh token is never lost.
+- **No call-outs:** the broker talks only to the identity providers, apps, Vault and proxies its
+  configuration names. CI runs the image with the network off and fails on any other attempt
+  (`harness/offline/smoke.sh`), and checks the shipped code names no outside host.
+- **Building the extension offline:** the image includes the extension builder:
+  `node extension/build.mjs --apps /etc/broker/apps.yaml ...`.
+
 ## Putting the relay agent in LibreChat
 
 The agent is served by the broker at `/agent/relay-agent.js`. It finds the person's token itself
@@ -183,6 +211,7 @@ location / {
 ```
 
 If LibreChat sends a Content-Security-Policy, add the broker to `script-src` and `connect-src`.
+Set `relay.allowedOrigins` (or `RELAY_ALLOWED_ORIGINS`) to LibreChat's origin, or the socket is refused.
 The test harness injects the script with Playwright instead; the nginx route above is not yet tested.
 
 ## The browser extension
@@ -291,16 +320,21 @@ apps:
       path: "/api/items/{id}"
       response: { title: title, content: body.storage.value, contentFormat: html }   # content "*" = whole document
 
-relay: { timeoutMs: 20000 }
+relay:
+  timeoutMs: 20000
+  allowedOrigins: [https://chat.example.com] # only these pages may open the relay socket; ["*"] relaxes it
+  allowQueryToken: false                     # true: also accept relay agents older than 2.3 (token in the URL)
 consent: { required: true, days: 30, store: data/grants.json }
 agents:                                      # AI agents acting through the broker
-  header: X-Agent-Id                         # set by LibreChat per MCP server entry, never by the model
-  default: assistant
+  keyHeader: X-Agent-Key                     # LibreChat sends the agent's key here, per MCP server entry
+  header: X-Agent-Id                         # a claimed agent name: ignored unless trustHeader
+  trustHeader: false                         # true: believe the name without a key (anyone with a token could claim any agent)
+  default: research                          # calls without a valid key; make it the least-trusted agent
   issuer: https://broker.example.com         # iss of actor tokens (default: publicUrl)
   signingKey: vault-transit:broker-signer    # published at /.well-known/jwks.json
   list:
-    assistant: { title: LibreChat assistant, apps: ["*"] }
-    research: { title: Research agent, apps: [ping-actor, pa-ledger] }
+    assistant: { title: LibreChat assistant, apps: ["*"], keyEnv: ASSISTANT_AGENT_KEY }
+    research: { title: Research agent, apps: [ping-actor, pa-ledger], keyEnv: RESEARCH_AGENT_KEY }
 approver: { app: ping-ciba, loginHint: email }   # OAuth app whose client sends approval pushes (CIBA)
 ```
 
@@ -315,10 +349,30 @@ The broker never trusts a client-supplied user id. Every MCP call must carry the
 access token, verified by the broker itself; `X-User-Id` is ignored for authorisation. Several
 issuers can be trusted (`OIDC_ISSUER` comma-separated); discovery tries OpenID Connect, then
 RFC 8414. With `BROKER_RESOURCE` set, the broker is a proper MCP-authorization resource server:
-audience and scope are checked, and clients are pointed at its protected-resource metadata. Relay
-sockets accept LibreChat's own session token (HS256, `JWT_SECRET`) or the IdP token, bound to
-the same email, so a tool call can only ever reach the browser of the person who made it.
-Every call is logged as JSON with the verified user, tool, sources and outcome; never a token.
+audience and scope are checked, and clients are pointed at its protected-resource metadata. When
+the person is identified by email, the IdP must vouch for it (`email_verified`, see
+`OIDC_EMAIL_VERIFIED`).
+
+Relay sockets are accepted only from the LibreChat origin (`relay.allowedOrigins`). The page agent
+sends its token as the first message, never in the URL, and the socket accepts LibreChat's own
+session token (HS256, `JWT_SECRET`) or the IdP token, bound to the same email, so a tool call can
+only ever reach the browser of the person who made it.
+
+## Relaxing a protection for a system that can't meet it
+
+Legacy identity providers and apps often can't do things the secure way, and reaching them can
+matter more. Every protection is on by default, and each has a switch: `OIDC_EMAIL_VERIFIED` per
+issuer, `relay.allowQueryToken`, `relay.allowedOrigins: ["*"]`, `agents.trustHeader`, and per app
+`oauth.pkce: plain | off`, `oauth.matchIdentity: false` and plain-`http` apps. Whatever is relaxed is
+logged at every start as a `security-relaxed` event, so it stays visible without blocking anyone.
+
+## Logs
+
+One JSON object per line (`at`, `level`, `event`, fields). Every call is logged with the verified
+person, agent, tool, sources and outcome. Everything passes through one module (`src/log.ts`) that
+masks secret-named fields, JWTs, `Bearer` values, `password=` pairs and URL query strings, and caps
+long values; stack traces only appear with `LOG_LEVEL=debug`. A lint rule (`no-console`) keeps
+every other module going through it.
 
 ## What the broker keeps, and how
 

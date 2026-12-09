@@ -1,0 +1,19 @@
+# People's browsers reach the broker here: OAuth callbacks, connect pages, the page agent script and
+# the relay WebSocket. LibreChat calls /mcp through the Service or this Route.
+apiVersion: route.openshift.io/v1
+kind: Route
+metadata:
+  name: mcp-identity-broker
+  annotations:
+    # Relay sockets stay open; don't cut them at the router's default 30 s.
+    haproxy.router.openshift.io/timeout: 1h
+spec:
+  host: broker.apps.example.com
+  to:
+    kind: Service
+    name: mcp-identity-broker
+  port:
+    targetPort: http
+  tls:
+    termination: edge
+    insecureEdgeTerminationPolicy: Redirect

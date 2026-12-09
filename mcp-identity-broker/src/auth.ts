@@ -33,6 +33,24 @@ export interface VerifierOptions {
   scopes: string[];         // scopes every MCP call needs (BROKER_REQUIRED_SCOPES)
   skewSec: number;
   jwksCooldownSec: number;  // min gap between JWKS refetches for unknown kids (JWKS_COOLDOWN_SEC)
+  // When the person is identified by the email claim, must the IdP vouch for it (email_verified)?
+  // require: email_verified must be true. if-present: refused only when it says false (ADFS and many
+  // older IdPs never send it). off: not checked. Per issuer: "require,https://adfs.example.com=if-present".
+  emailVerified?: { default: EmailVerifiedMode; byIssuer: Record<string, EmailVerifiedMode> };
+}
+export type EmailVerifiedMode = "require" | "if-present" | "off";
+
+/** Parse OIDC_EMAIL_VERIFIED: a default mode and/or issuer=mode pairs, comma-separated. */
+export function parseEmailVerified(v: string | undefined): { default: EmailVerifiedMode; byIssuer: Record<string, EmailVerifiedMode> } {
+  const modes = new Set(["require", "if-present", "off"]);
+  const out = { default: "require" as EmailVerifiedMode, byIssuer: {} as Record<string, EmailVerifiedMode> };
+  for (const item of (v ?? "").split(",").map((x) => x.trim()).filter(Boolean)) {
+    const i = item.lastIndexOf("=");
+    const [iss, mode] = i > 0 ? [item.slice(0, i), item.slice(i + 1)] : [undefined, item];
+    if (!modes.has(mode)) throw new Error(`OIDC_EMAIL_VERIFIED: '${mode}' is not require, if-present or off`);
+    if (iss) out.byIssuer[iss] = mode as EmailVerifiedMode; else out.default = mode as EmailVerifiedMode;
+  }
+  return out;
 }
 
 export function optionsFromEnv(): VerifierOptions {
@@ -43,6 +61,7 @@ export function optionsFromEnv(): VerifierOptions {
     scopes: csv(process.env.BROKER_REQUIRED_SCOPES),
     skewSec: Number(process.env.TOKEN_SKEW_SEC ?? 30),
     jwksCooldownSec: Number(process.env.JWKS_COOLDOWN_SEC ?? 30),
+    emailVerified: parseEmailVerified(process.env.OIDC_EMAIL_VERIFIED),
   };
 }
 
@@ -91,7 +110,15 @@ export class TokenVerifier {
     const granted = typeof p.scope === "string" ? p.scope.split(" ") : Array.isArray(p.scp) ? (p.scp as string[]) : typeof p.scp === "string" ? (p.scp as string).split(" ") : [];
     if (forMcp && scopes.some((s) => !granted.includes(s)))
       return { ok: false, error: "insufficient_scope", reason: `needs scope ${scopes.join(" ")}` };
-    const key = keyOf(p.email) ?? keyOf(p.upn) ?? keyOf(p.preferred_username);
+    const byEmail = keyOf(p.email);
+    if (byEmail) {
+      const ev = this.opts.emailVerified;
+      const mode = ev?.byIssuer[iss] ?? ev?.default ?? "require";
+      const said = p.email_verified === true || p.email_verified === "true" ? true : p.email_verified === false || p.email_verified === "false" ? false : undefined;
+      if ((mode === "require" && said !== true) || (mode === "if-present" && said === false))
+        return { ok: false, error: "invalid_token", reason: said === false ? "the identity provider says this email is not verified" : "the token doesn't say the email is verified (email_verified); for an IdP that never sends it, set OIDC_EMAIL_VERIFIED=if-present for that issuer" };
+    }
+    const key = byEmail ?? keyOf(p.upn) ?? keyOf(p.preferred_username);
     if (!key) return { ok: false, error: "invalid_token", reason: "no email claim" };
     const act = (p.act as { sub?: string } | undefined)?.sub;
     return { ok: true, who: { key, subject: String(p.sub), via: "oidc", issuer: iss, scopes: granted, agent: act } };

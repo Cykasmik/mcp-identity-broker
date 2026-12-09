@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
-import type { Server } from "node:http";
+import type { IncomingMessage, Server } from "node:http";
 import { WebSocketServer, type WebSocket } from "ws";
+import { log } from "../log.js";
 
 /**
  * The relay hub borrows the person's own browser. MCP tool calls run server-side, so for apps
@@ -68,6 +69,7 @@ export interface ApprovalAsk { code: string; action: string; agent?: string; app
 interface Asking { user: string; apps: Set<string>; resolve: (d: Record<string, boolean>) => void; timer: NodeJS.Timeout }
 interface Pending { resolve: (r: RelayResponse) => void; reject: (e: RelayError) => void; timer: NodeJS.Timeout; user: string }
 
+export interface RelayOptions { allowedOrigins: string[]; allowQueryToken: boolean }
 type VerifyUser = (token: string | undefined) => Promise<string | null> | string | null;
 
 export class RelayHub {
@@ -75,33 +77,87 @@ export class RelayHub {
   private readonly pending = new Map<string, Pending>();
   private readonly asking = new Map<string, Asking>();
   private consent?: ConsentHandlers;
+  private wss?: WebSocketServer;
 
   constructor(private readonly timeoutMs: number) {}
 
-  attach(server: Server, path: string, verify: VerifyUser, consent: ConsentHandlers): void {
+  /**
+   * Accept browser sockets on `path`. Only pages from `opts.allowedOrigins` may connect (a browser
+   * always sends Origin on a WebSocket, and a page can't fake it). The page proves who it is with
+   * its first message, {type:"auth", token}, so the token never sits in a URL where proxy logs
+   * could keep it. `allowQueryToken` relaxes that for older relay agents.
+   */
+  attach(server: Server, path: string, verify: VerifyUser, consent: ConsentHandlers, opts: RelayOptions): void {
     this.consent = consent;
-    const wss = new WebSocketServer({ server, path, maxPayload: 60 * 1024 * 1024 });
+    const anyOrigin = opts.allowedOrigins.includes("*");
+    const origins = new Set(opts.allowedOrigins.map((o) => o.replace(/\/+$/, "").toLowerCase()));
+    const wss = new WebSocketServer({
+      server, path, maxPayload: 60 * 1024 * 1024,
+      verifyClient: (info: { origin?: string; req: IncomingMessage }, cb: (ok: boolean, code?: number, msg?: string) => void) => {
+        const origin = (info.origin ?? "").replace(/\/+$/, "").toLowerCase();
+        if (anyOrigin || (origin && origins.has(origin))) return cb(true);
+        log("relay-origin-refused", { origin: origin || "(none)" }, "warn");
+        cb(false, 403, "origin not allowed");
+      },
+    });
+    this.wss = wss;
     wss.on("connection", async (ws, req) => {
-      // Buffer anything the page sends while the token is being verified.
-      const early: string[] = [];
-      const buffer = (raw: unknown) => early.push(String(raw));
-      ws.on("message", buffer);
-      const token = new URL(req.url ?? "", "http://x").searchParams.get("token") ?? undefined;
       let user: string | null = null;
-      try { user = await verify(token); } catch { user = null; }
+      const queryToken = new URL(req.url ?? "", "http://x").searchParams.get("token") ?? undefined;
+      const early: string[] = [];
+      if (queryToken && opts.allowQueryToken) {
+        const buffer = (raw: unknown) => early.push(String(raw));
+        ws.on("message", buffer);
+        try { user = await verify(queryToken); } catch { user = null; }
+        ws.off("message", buffer);
+      } else if (queryToken) {
+        ws.close(4401, "token in URL not accepted; update the relay agent");
+        log("relay-query-token-refused", {}, "warn");
+        return;
+      } else {
+        // The first message must be {type:"auth", token}; anything sent after it waits until it's checked.
+        user = await new Promise<string | null>((resolve) => {
+          const timer = setTimeout(() => resolve(null), 10_000);
+          let first = true;
+          ws.on("message", function onFirst(raw: unknown) {
+            if (!first) { early.push(String(raw)); return; }
+            first = false;
+            let m: { type?: string; token?: unknown } | undefined;
+            try { m = JSON.parse(String(raw)); } catch { /* not JSON */ }
+            if (m?.type !== "auth" || typeof m.token !== "string") { clearTimeout(timer); resolve(null); return; }
+            Promise.resolve(verify(m.token)).catch(() => null).then((u) => {
+              clearTimeout(timer);
+              ws.off("message", onFirst);
+              resolve(u);
+            });
+          });
+        });
+      }
       if (!user) { ws.close(4401, "unauthorized"); return; }
-      ws.off("message", buffer);
       const peer: Peer = { ws, extension: null };
       let set = this.peers.get(user);
       if (!set) this.peers.set(user, (set = new Set()));
       set.add(peer);
-      const onMsg = (raw: unknown) => this.onMessage(user!, peer, String(raw));
+      // One bad message (or a failing store) must never take the broker down for everyone.
+      const onMsg = (raw: unknown) => {
+        try { this.onMessage(user!, peer, String(raw)); }
+        catch (e) {
+          log("relay-message-failed", { user, error: e instanceof Error ? e : String(e) }, "error");
+          try { ws.send(JSON.stringify({ type: "error", message: "The broker couldn't save that. Try again, or tell your administrator." })); } catch { /* gone */ }
+        }
+      };
       ws.on("message", onMsg);
       ws.on("close", () => set!.delete(peer));
       ws.on("error", () => set!.delete(peer));
-      for (const m of early) onMsg(m);
       ws.send(JSON.stringify({ type: "welcome", user }));
+      for (const m of early) onMsg(m);
     });
+  }
+
+  /** Graceful shutdown: tell every open tab to reconnect later, and stop accepting sockets. */
+  close(): void {
+    for (const set of this.peers.values()) for (const p of set) { try { p.ws.close(1012, "broker restarting"); } catch { /* gone */ } }
+    this.wss?.close();
   }
 
   private onMessage(user: string, peer: Peer, raw: string): void {

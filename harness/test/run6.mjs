@@ -242,7 +242,7 @@ await connectHttp(linkIn(r.text, "connect"), { username: "bob", password: "wrong
 r = await bob.call("search", { query: "warehouse", sources: ["legacy-basic"] });
 check("bob saved a wrong password -> told it wasn't accepted, with a link to fix it", probs(r)["legacy-basic"]?.kind === "connect_required" && /didn't accept/.test(r.text), r.text);
 const vault = existsSync("/out/vault.json") ? readFileSync("/out/vault.json", "utf8") : "";
-check("vault on disk holds no plaintext password or token", vault.length > 100 && !/NOT-SECRET|alice-legacy|access_token|eyJ/.test(vault), vault.slice(0, 200));
+check("vault on disk holds no plaintext password or token", vault.length > 100 && !/NOT-SECRET|alice-legacy|access_token|eyJ[\w-]{8,}\.[\w-]{8,}\./.test(vault), vault.slice(0, 200));
 
 console.log("--- multi-step web apps through the browser (page agent, no extension)");
 r = await alice.call("search", { query: "depot", sources: ["sharepoint", "webforms", "xsrf-app", "mfa-app", "spa-app"] });

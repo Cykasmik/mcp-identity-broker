@@ -1,0 +1,13 @@
+# Placeholder: replace with your own apps.yaml in your overlay (configMapGenerator, behavior: replace).
+# See mcp-identity-broker/README.md ("apps.yaml reference") and mcp-identity-broker/apps.yaml.
+publicUrl: https://broker.apps.example.com
+relay:
+  allowedOrigins: [https://chat.apps.example.com]
+apps:
+  wiki:
+    title: Team wiki
+    strategy: user-token
+    baseUrl: https://wiki.example.com
+    token: { from: X-Wiki-Token }
+    search: { path: "/rest/api/search?cql={cql}", cqlTemplate: 'text ~ "{query}"' }
+    fetch: { path: "/rest/api/content/{id}?expand=body.storage" }

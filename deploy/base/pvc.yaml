@@ -1,0 +1,10 @@
+# The sealed vault (OAuth grants, app passwords) and consent decisions.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: mcp-identity-broker-data
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 1Gi

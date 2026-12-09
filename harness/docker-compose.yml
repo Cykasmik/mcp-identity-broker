@@ -4,8 +4,14 @@ x-node: &node
   restart: "no"
 services:
   broker:
-    build: { context: ../mcp-identity-broker, dockerfile: ../harness/Dockerfile.broker }
-    environment: { APPS_CONFIG: /config/apps.test.yaml, JWT_SECRET: stage1-test-secret, PORT: "3080" }
+    # The production image (UBI, any UID in group 0); run as the host user here so it can write ./out.
+    build: { context: ../mcp-identity-broker }
+    user: "${HARNESS_UID:-1000}:0"
+    environment:
+      APPS_CONFIG: /config/apps.test.yaml
+      JWT_SECRET: stage1-test-secret
+      PORT: "3080"
+      RELAY_ALLOWED_ORIGINS: "https://page.lab.test,https://chat.lab.test,http://librechat.internal.test:3080"
     volumes: ["./apps.test.yaml:/config/apps.test.yaml:ro"]
     networks: { lab: { aliases: [broker.internal.test] } }
   confluence:

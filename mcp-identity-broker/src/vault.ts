@@ -2,6 +2,7 @@ import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { vault as kmsClient } from "./keys.js";
+import { log, warn } from "./log.js";
 
 /**
  * Per-person secrets the broker must keep between calls: OAuth refresh tokens and DPoP keys,
@@ -30,7 +31,7 @@ export class Vault {
     this.persistent = !!(secret || kms);
     this.keySource = kms ? "kms" : secret ? "env" : "memory";
     this.key = secret && !kms ? createHash("sha256").update(`mcp-identity-broker vault\0${secret}`).digest() : randomBytes(32);
-    if (!this.persistent) console.warn(JSON.stringify({ at: new Date().toISOString(), event: "vault-ephemeral", message: "BROKER_VAULT_KEY / BROKER_VAULT_KMS not set: connections are kept in memory only and are lost on restart" }));
+    if (!this.persistent) warn("vault-ephemeral", { message: "BROKER_VAULT_KEY / BROKER_VAULT_KMS not set: connections are kept in memory only and are lost on restart" });
     this.ready = kms ? this.unwrap(kms) : Promise.resolve();
     if (this.persistent) try { this.data = JSON.parse(readFileSync(file, "utf8")); } catch { this.data = {}; }
   }
@@ -100,4 +101,3 @@ export class Vault {
   }
 }
 
-const log = (event: string, extra: Record<string, unknown>) => console.log(JSON.stringify({ at: new Date().toISOString(), event, ...extra }));

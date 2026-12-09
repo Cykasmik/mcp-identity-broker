@@ -11,6 +11,9 @@ import { PasswordManager } from "/app/dist/password.js";
 import { challenge, lenientFetch } from "/app/dist/oauth.js";
 import { TokenVerifier } from "/app/dist/auth.js";
 import { signer, signJwt } from "/app/dist/keys.js";
+import { parseEmailVerified } from "/app/dist/auth.js";
+import { resolveAgent } from "/app/dist/agents.js";
+import { redact, scrub } from "/app/dist/log.js";
 import * as jose from "/app/node_modules/jose/dist/webapi/index.js";
 import { createServer } from "node:http";
 import { generateKeyPairSync } from "node:crypto";
@@ -220,7 +223,7 @@ const idp = createServer(async (req, res) => {
 });
 await new Promise((r) => idp.listen(0, "127.0.0.1", r));
 const ISS = `http://127.0.0.1:${idp.address().port}`;
-const mint = (kid, claims = {}) => new jose.SignJWT({ email: "Alice@Lab.test", azp: "librechat", aud: ["https://broker/mcp"], scope: "openid mcp:tools", ...claims })
+const mint = (kid, claims = {}) => new jose.SignJWT({ email: "Alice@Lab.test", email_verified: true, azp: "librechat", aud: ["https://broker/mcp"], scope: "openid mcp:tools", ...claims })
   .setProtectedHeader({ alg: keys[kid].alg, kid }).setIssuer(ISS).setSubject("s1").setIssuedAt().setExpirationTime("5m").sign(keys[kid].privateKey);
 const V = (o = {}) => new TokenVerifier({ issuers: [ISS], clients: ["librechat"], resource: "https://broker/mcp", scopes: ["mcp:tools"], skewSec: 30, jwksCooldownSec: 0, ...o });
 await t("verifier: ES256 token with the broker in aud and the scope -> alice", async () => {
@@ -265,7 +268,55 @@ await t("verifier: RFC 9728 metadata names the resource and its issuers", () => 
   const m = V().metadata("https://broker/mcp");
   eq([m.resource, m.authorization_servers, m.scopes_supported], ["https://broker/mcp", [ISS], ["mcp:tools"]]);
 });
+await t("verifier: email not marked verified -> refused by default, with what to set for IdPs that never send it", async () => {
+  const missing = await V().verify(await mint("k1", { email_verified: undefined }));
+  const no = await V().verify(await mint("k1", { email_verified: false }));
+  eq([missing.ok, /OIDC_EMAIL_VERIFIED/.test(missing.reason), no.ok, /not verified/.test(no.reason)], [false, true, false, true]);
+});
+await t("verifier: if-present (per issuer) accepts a missing claim but still refuses false; off accepts both", async () => {
+  const ifp = V({ emailVerified: parseEmailVerified(`require,${ISS}=if-present`) });
+  const off = V({ emailVerified: parseEmailVerified("off") });
+  eq([(await ifp.verify(await mint("k1", { email_verified: undefined }))).ok, (await ifp.verify(await mint("k1", { email_verified: false }))).ok,
+      (await off.verify(await mint("k1", { email_verified: false }))).ok], [true, false, true]);
+});
+await t("verifier: identity from upn (no email claim) isn't subject to the email check", async () =>
+  eq((await V().verify(await mint("k1", { email: undefined, email_verified: undefined, upn: "alice@lab.test" }))).who?.key, "alice@lab.test"));
 idp.close();
+
+// ---- agents: proven by key, never by a claimed name ----------------------------------------------
+const AG = { header: "X-Agent-Id", keyHeader: "X-Agent-Key", trustHeader: false, default: "research",
+  list: { assistant: { apps: ["*"], keyEnv: "A_KEY" }, research: { apps: ["x"], keyEnv: "R_KEY" } } };
+const ENV = { A_KEY: "key-a", R_KEY: "key-r" };
+await t("agents: the key decides the agent; a name claimed alongside it is ignored", () => {
+  const d = resolveAgent(AG, { "x-agent-key": "key-a", "x-agent-id": "research" }, undefined, ENV);
+  eq([d.agent, d.how, d.ignoredClaim], ["assistant", "key", "research"]);
+});
+await t("agents: a claimed name without a key -> the default (least-trusted) agent", () => {
+  const d = resolveAgent(AG, { "x-agent-id": "assistant" }, undefined, ENV);
+  eq([d.agent, d.how, d.ignoredClaim], ["research", "default", "assistant"]);
+});
+await t("agents: a wrong key -> refused; a key for an agent whose env var is unset never matches", () => {
+  eq(resolveAgent(AG, { "x-agent-key": "nope" }, undefined, ENV).ok, false);
+  eq(resolveAgent(AG, { "x-agent-key": "" }, undefined, {}).agent, "research");
+  eq(resolveAgent(AG, { "x-agent-key": "key-a" }, undefined, {}).ok, false);
+});
+await t("agents: the IdP's act claim is believed; trustHeader relaxation believes the header", () => {
+  eq(resolveAgent(AG, {}, "assistant", ENV).agent, "assistant");
+  eq(resolveAgent({ ...AG, trustHeader: true }, { "x-agent-id": "assistant" }, undefined, ENV).agent, "assistant");
+  eq(resolveAgent({ ...AG, trustHeader: true }, { "x-agent-id": "nobody" }, undefined, ENV).ok, false);
+});
+
+// ---- logging: secrets can't reach the logs ---------------------------------------------------------
+await t("log: secret-named fields, JWTs, bearer values and URL queries are masked", () => {
+  const r = redact({ user: "alice", refresh_token: "rt-123", clientSecret: "s", password: "p", nested: { authorization: "Bearer abc" },
+    note: "got eyJhbGciOiJFUzI1NiJ9.eyJzdWIiOiJhIn0.sig and Bearer abcdefghijk", url: "https://idp/cb?code=abc&state=xyz" });
+  eq([r.user, r.refresh_token, r.clientSecret, r.password, r.nested.authorization], ["alice", "[redacted]", "[redacted]", "[redacted]", "[redacted]"]);
+  eq([/eyJ|abcdefghijk/.test(r.note), r.url], [false, "https://idp/cb?…"]);
+});
+await t("log: password=... pairs in error text are masked; long strings capped", () => {
+  ok(!/hunter2/.test(scrub("POST failed: grant_type=password&username=a&password=hunter2")));
+  ok(scrub("x".repeat(5000)).length < 1100);
+});
 
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

@@ -112,6 +112,8 @@ publicUrl: https://broker.internal.example.com   # OAuth callback and connect pa
 
 relay:
   timeoutMs: 20000          # how long the broker waits for the person's browser
+  allowedOrigins:           # only LibreChat's page may open the relay socket
+    - https://chat.internal.example.com
 
 consent:
   required: true            # each person approves each connector in LibreChat before first use
@@ -121,9 +123,9 @@ consent:
 # AI agents acting through the broker (optional). LibreChat sets X-Agent-Id per MCP server entry;
 # a call reaches an app only if the person AND the agent may use it.
 # agents:
-#   default: assistant
+#   default: research                         # calls without a valid agent key act as this (least-trusted) agent
 #   signingKey: vault-transit:broker-signer   # actor tokens + private_key_jwt; published at /.well-known/jwks.json
 #   list:
-#     assistant: { title: LibreChat assistant, apps: ["*"] }
-#     research: { title: Research agent, apps: [confluence] }
+#     assistant: { title: LibreChat assistant, apps: ["*"], keyEnv: ASSISTANT_AGENT_KEY }
+#     research: { title: Research agent, apps: [confluence], keyEnv: RESEARCH_AGENT_KEY }
 # approver: { app: my-ping-app }               # OAuth app whose client sends per-request approvals by CIBA

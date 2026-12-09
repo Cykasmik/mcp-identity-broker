@@ -46,9 +46,9 @@ const Step = z
     method: z.enum(["GET", "POST"]).default("GET"),
     body: z.string().optional(),
     contentType: z.string().optional(),
-    headers: z.record(z.string()).optional(),
+    headers: z.record(z.string(), z.string()).optional(),
     format: z.enum(["auto", "json", "xml", "html", "text"]).default("auto"),
-    extract: z.record(z.string()).optional(),
+    extract: z.record(z.string(), z.string()).optional(),
   })
   .strict();
 
@@ -60,7 +60,7 @@ const Endpoint = z
     readOnly: z.boolean().optional(),
     body: z.string().optional(),         // template; {query} is JSON-escaped for JSON bodies, XML-escaped for XML
     contentType: z.string().optional(),
-    headers: z.record(z.string()).optional(),
+    headers: z.record(z.string(), z.string()).optional(),
     format: z.enum(["auto", "json", "xml", "html", "text", "pdf"]).default("auto"),
     cqlTemplate: z.string().optional(),  // Confluence: CQL with {query}; exposed to the path as {cql}
     limit: z.number().int().min(1).max(100).optional(),
@@ -118,7 +118,7 @@ const OAuth = z
     audience: z.string().optional(),             // non-standard "audience" parameter some servers want
     acr: z.string().optional(),                  // acr_values to ask for up front
     prompt: z.string().optional(),               // e.g. select_account
-    extraParams: z.record(z.string()).optional(),
+    extraParams: z.record(z.string(), z.string()).optional(),
     par: z.enum(["auto", "always", "never"]).default("auto"),
     dpop: z.enum(["auto", "always", "never"]).default("auto"),
     // The account that signs in must be the person (email claim of the ID token). Stops someone
@@ -147,7 +147,7 @@ const Password = z
   .object({
     scheme: z.enum(["auto", "basic", "digest", "steps"]).default("auto"), // auto: whatever the 401 asks for
     fields: z.array(z.enum(["username", "password"])).default(["username", "password"]),
-    labels: z.record(z.string()).optional(),     // e.g. { password: "API key" }
+    labels: z.record(z.string(), z.string()).optional(),     // e.g. { password: "API key" }
   })
   .strict();
 
@@ -232,8 +232,17 @@ const App = z
 
 const Config = z
   .object({
-    apps: z.record(App),
-    relay: z.object({ timeoutMs: z.number().int().default(20000) }).strict().default({ timeoutMs: 20000 }),
+    apps: z.record(z.string(), App),
+    relay: z.object({
+      timeoutMs: z.number().int().default(20000),
+      // Pages allowed to open the relay socket (the LibreChat origin, e.g. https://chat.example.com).
+      // Required: a socket from any other origin, or with no Origin, is refused. ["*"] relaxes it.
+      // RELAY_ALLOWED_ORIGINS (comma-separated) overrides.
+      allowedOrigins: z.array(z.string()).default([]),
+      // Relaxation for relay agents older than 2.3, which put the token in the URL (where proxy
+      // logs can capture it). Current agents send it as the first message.
+      allowQueryToken: z.boolean().default(false),
+    }).strict().prefault({}),
     publicUrl: z.string().url().optional(), // where people's browsers reach the broker (OAuth callback, connect pages)
     // AI agents acting through the broker. The agent comes from a header LibreChat sets per MCP
     // server entry (never from the model). Each agent gets its own app allowlist (the call is
@@ -241,10 +250,21 @@ const Config = z
     agents: z
       .object({
         header: z.string().default("X-Agent-Id"),
+        // The agent is proven by a secret key LibreChat sends per MCP server entry (from its own
+        // environment, which people never see). The key decides the agent; a call without a valid
+        // key acts as `default`, so make that the least-trusted agent.
+        keyHeader: z.string().default("X-Agent-Key"),
+        // Relaxation for setups that can't send a key: believe the agent name in `header`. Anyone
+        // holding a valid token could then claim any agent. Logged at startup.
+        trustHeader: z.boolean().default(false),
         default: z.string().default("assistant"),
         issuer: z.string().url().optional(),      // iss of actor tokens (default: publicUrl)
         signingKey: z.string().optional(),        // key spec for actor tokens
-        list: z.record(z.object({ title: z.string().optional(), apps: z.array(z.string()).default(["*"]) }).strict())
+        list: z.record(z.string(), z.object({
+          title: z.string().optional(),
+          apps: z.array(z.string()).default(["*"]),
+          keyEnv: z.string().optional(),          // env var holding this agent's key (never the key itself)
+        }).strict())
           .default({ assistant: { apps: ["*"] } }),
       })
       .strict()
@@ -258,7 +278,7 @@ const Config = z
         store: z.string().default("data/grants.json"),
       })
       .strict()
-      .default({}),
+      .prefault({}),
   })
   .strict();
 

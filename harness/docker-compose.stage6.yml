@@ -13,6 +13,8 @@ services:
       VAULT_ROLE_ID: broker-role-NOT-SECRET
       VAULT_SECRET_ID: broker-secret-id-NOT-SECRET
       BROKER_RESOURCE: https://broker.lab.test/mcp
+      ASSISTANT_AGENT_KEY: assistant-agent-key-NOT-SECRET
+      RESEARCH_AGENT_KEY: research-agent-key-NOT-SECRET
       BROKER_REQUIRED_SCOPES: mcp-tools
       JWKS_COOLDOWN_SEC: "5"
       JWKS_PUBLISH_LEAD_SEC: "65"

@@ -6,6 +6,7 @@ import type { Hit, Item } from "./map.js";
 import { approvalCode, type OAuthManager } from "./oauth.js";
 import type { PasswordManager } from "./password.js";
 import { INTERACTIVE_MS, type RelayHub } from "./relay/hub.js";
+import { error, log } from "./log.js";
 
 export interface SourceHit extends Hit { source: string }
 export interface SourceProblem { source: string; kind: ErrorKind; message: string; connectUrl?: string; acr?: string }
@@ -44,7 +45,7 @@ export class Pipeline {
       } else problems.push(problem(a, r.reason));
     });
     this.offerConnect(ctx.user, problems);
-    log(ctx.user, "search", { apps: allowed.map((a) => a.name), hits: hits.length, problems: problems.map((p) => `${p.source}:${p.kind}`) });
+    audit(ctx.user, "search", { apps: allowed.map((a) => a.name), hits: hits.length, problems: problems.map((p) => `${p.source}:${p.kind}`) });
     return { hits, problems, notes };
   }
 
@@ -57,11 +58,11 @@ export class Pipeline {
     if (unapproved.length) throw new BrokerError(unapproved[0].kind, unapproved[0].message, source);
     try {
       const r = await deadline(app, this.adapter.fetch(ctx, app, id));
-      log(ctx.user, "fetch", { app: source, ok: true });
+      audit(ctx.user, "fetch", { app: source, ok: true });
       return { ...r.value, id, source, notes: r.notes };
     } catch (e) {
       const p = problem(app, e);
-      log(ctx.user, "fetch", { app: source, ok: false, kind: p.kind });
+      audit(ctx.user, "fetch", { app: source, ok: false, kind: p.kind });
       this.offerConnect(ctx.user, [p]);
       throw new BrokerError(p.kind, p.message, source);
     }
@@ -199,7 +200,7 @@ export class Pipeline {
       const d = await this.hub.askApproval(ctx.user, {
         code, action, agent: agentTitle, apps: browser.map((a) => ({ name: a.name, title: a.title ?? a.name })),
       }, waitSec * 1000);
-      log(ctx.user, "approval", { via: "browser", code, decisions: d });
+      audit(ctx.user, "approval", { via: "browser", code, decisions: d });
       for (const a of browser) {
         if (d[a.name] === true) ok.push(a);
         else problems.push({ source: a.name, kind: d[a.name] === false ? "denied" : "consent_required",
@@ -219,7 +220,7 @@ export class Pipeline {
       try {
         await this.oauth.ciba(ctx.user, ap, { scope: "openid email", binding, waitSec, loginHint: this.config.approver!.loginHint === "sub" ? undefined : ctx.user });
         ok.push(...phone);
-        log(ctx.user, "approved", { via: "ciba", apps: phone.map((a) => a.name), code });
+        audit(ctx.user, "approved", { via: "ciba", apps: phone.map((a) => a.name), code });
       } catch (e) {
         const declined = e instanceof BrokerError && !!e.detail?.declined;
         for (const a of phone) problems.push({ source: a.name, kind: declined ? "denied" : "consent_required",
@@ -257,10 +258,10 @@ function problem(app: AppConfig, e: unknown): SourceProblem {
     source: app.name, kind: e.kind, message: e.message,
     ...(e.detail?.connectUrl ? { connectUrl: String(e.detail.connectUrl) } : {}), ...(e.detail?.acr ? { acr: String(e.detail.acr) } : {}),
   };
-  console.error(JSON.stringify({ at: new Date().toISOString(), event: "adapter-crash", app: app.name, error: String((e as Error)?.stack ?? e) }));
+  error("adapter-crash", { app: app.name, error: e instanceof Error ? e : String(e) });
   return { source: app.name, kind: "http", message: `${app.title ?? app.name} failed unexpectedly (${(e as Error)?.message ?? e}).` };
 }
 
-function log(user: string, op: string, extra: Record<string, unknown>) {
-  console.log(JSON.stringify({ at: new Date().toISOString(), event: op, user, ...extra }));
+function audit(user: string, op: string, extra: Record<string, unknown>) {
+  log(op, { user, ...extra });
 }

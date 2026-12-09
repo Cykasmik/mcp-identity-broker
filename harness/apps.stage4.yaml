@@ -171,4 +171,4 @@ apps:
 relay:
   timeoutMs: 8000
 consent:
-  store: /data/grants.json
+  store: /var/lib/broker/grants.json

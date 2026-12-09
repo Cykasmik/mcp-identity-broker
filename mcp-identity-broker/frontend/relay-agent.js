@@ -18,7 +18,7 @@
 (function () {
   "use strict";
   if (window.__mcpBrokerAgent) return;
-  const VERSION = "2.2.0";
+  const VERSION = "2.3.0";
   const script = document.currentScript;
   const BROKER_WS = window.__BROKER_WS__ || (script && script.dataset.broker) || "";
   // Connect links are only ever opened on the broker's own origin.
@@ -49,8 +49,9 @@
     if (!BROKER_WS) { console.warn("[mcp-broker] no broker address (data-broker or __BROKER_WS__)"); return; }
     const token = await sessionToken();
     if (!token) { retry(); return; }   // signed out: try again later
-    ws = new WebSocket(`${BROKER_WS}?token=${encodeURIComponent(token)}`);
-    ws.onopen = () => { backoff = 1000; hello(); send({ type: "consent-list" }); };
+    // The token goes in the first message, never in the URL (proxy logs keep URLs).
+    ws = new WebSocket(BROKER_WS);
+    ws.onopen = () => { backoff = 1000; send({ type: "auth", token }); hello(); send({ type: "consent-list" }); };
     ws.onmessage = (ev) => {
       let msg;
       try { msg = JSON.parse(ev.data); } catch (_) { return; }

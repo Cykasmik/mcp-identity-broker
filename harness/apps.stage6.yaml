@@ -5,14 +5,15 @@
 # OCSP, SPIFFE workload identity with rotation, and signing keys + vault key held in a KMS
 # (HashiCorp Vault Transit). All credentials here are fake lab values or env var names.
 publicUrl: https://broker.lab.test
-consent: { required: true, store: /data/grants.json }
+consent: { required: true, store: /var/lib/broker/grants.json }
 agents:
   header: X-Agent-Id
-  default: assistant
+  keyHeader: X-Agent-Key
+  default: research                  # a call without a valid agent key acts as the least-trusted agent
   signingKey: vault-transit:broker-signer
   list:
-    assistant: { title: LibreChat assistant, apps: ["*"] }
-    research: { title: Research agent, apps: [ping-actor, pa-ledger] }
+    assistant: { title: LibreChat assistant, apps: ["*"], keyEnv: ASSISTANT_AGENT_KEY }
+    research: { title: Research agent, apps: [ping-actor, pa-ledger], keyEnv: RESEARCH_AGENT_KEY }
 approver: { app: ping-ciba }
 
 apps:

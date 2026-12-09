@@ -1,4 +1,6 @@
 import { createServer } from "node:http";
+import { mkdirSync, unlinkSync, writeFileSync } from "node:fs";
+import { dirname } from "node:path";
 import { verifier, verifyRelayToken } from "./auth.js";
 import { publishedJwks, signer } from "./keys.js";
 import express from "express";
@@ -14,11 +16,19 @@ import { Tickets } from "./connect.js";
 import { OAuthManager } from "./oauth.js";
 import { PasswordManager } from "./password.js";
 import { Vault } from "./vault.js";
+import { agentWarnings, resolveAgent } from "./agents.js";
+import { error, log, warn } from "./log.js";
+
+// Crashes are logged (redacted) and end the process, so the platform restarts it cleanly.
+process.on("unhandledRejection", (e) => error("unhandled-rejection", { error: e instanceof Error ? e : String(e) }));
+process.on("uncaughtException", (e) => { error("uncaught-exception", { error: e }); process.exit(1); });
 
 const config = loadConfig(process.env.APPS_CONFIG ?? "apps.yaml");
 const port = Number(process.env.PORT ?? 3080);
 const publicUrl = (process.env.BROKER_PUBLIC_URL ?? config.publicUrl ?? `http://localhost:${port}`).replace(/\/+$/, "");
 const hub = new RelayHub(config.relay.timeoutMs);
+const relayOrigins = process.env.RELAY_ALLOWED_ORIGINS ? process.env.RELAY_ALLOWED_ORIGINS.split(",").map((x) => x.trim()).filter(Boolean) : config.relay.allowedOrigins;
+let draining = false;
 const consent = new ConsentStore(process.env.CONSENT_STORE ?? config.consent.store, config.consent.days, config.apps);
 const vault = new Vault(process.env.VAULT_STORE ?? "data/vault.json");
 await vault.ready;
@@ -37,6 +47,10 @@ const pipeline = new Pipeline(config, hub, consent, oauth, passwords);
 
 const app = express();
 app.set("trust proxy", false);
+app.disable("x-powered-by");
+// Count requests in progress, so shutdown can let them finish.
+let active = 0;
+app.use((_req, res, next) => { active++; res.once("close", () => active--); next(); });
 // Connect pages (OAuth sign-in start/finish, password entry) open in the person's own browser.
 oauth.routes(app);
 passwords.routes(app);
@@ -55,7 +69,7 @@ app.post("/mcp", async (req, res) => {
   const v = await verifier().verify(bearer);
   if (!v.ok) {
     // RFC 9728 / MCP authorization: tell the client where to find out how to get a token for us.
-    console.warn(JSON.stringify({ at: new Date().toISOString(), event: "mcp-unauthenticated", why: v.reason, ...describeToken(bearer, headers["authorization"]) }));
+    warn("mcp-unauthenticated", { why: v.reason, ...describeToken(bearer, headers["authorization"]) });
     const scope = v.error === "insufficient_scope" ? `, scope="${verifier().opts.scopes.join(" ")}"` : "";
     res.status(v.error === "insufficient_scope" ? 403 : 401)
       .set("WWW-Authenticate", `Bearer resource_metadata="${resourceMetadataUrl}", error="${v.error}", error_description="${v.reason.replace(/"/g, "'")}"${scope}`)
@@ -64,17 +78,22 @@ app.post("/mcp", async (req, res) => {
   }
   const who = v.who;
   const userId = who.key;
-  // Which agent is acting: the header LibreChat sets for this MCP server entry, else the IdP's own
-  // act claim, else the default. An unknown agent is refused rather than treated as the default.
-  const agent = agents ? (headers[agents.header.toLowerCase()]?.trim() || who.agent || agents.default) : undefined;
-  if (agents && agent && !agents.list[agent]) {
-    console.warn(JSON.stringify({ at: new Date().toISOString(), event: "mcp-unknown-agent", user: userId, agent }));
-    res.status(403).json(jsonRpcError(`Unknown agent '${agent}'.`));
-    return;
+  // Which agent is acting: proven by the key LibreChat sends for this MCP server entry, else the
+  // IdP's own act claim, else the default (least-trusted) agent. A wrong key is refused.
+  let agent: string | undefined;
+  if (agents) {
+    const d = resolveAgent(agents, headers, who.agent);
+    if (!d.ok) {
+      warn("mcp-agent-refused", { user: userId, why: d.message });
+      res.status(d.status).json(jsonRpcError(d.message));
+      return;
+    }
+    agent = d.agent;
+    if (d.ignoredClaim) warn("mcp-agent-claim-ignored", { user: userId, claimed: d.ignoredClaim, acting: agent, how: d.how });
   }
-  console.log(JSON.stringify({ at: new Date().toISOString(), event: "mcp", user: userId, sub: who.subject, agent, method: req.body?.method, tool: req.body?.params?.name }));
+  log("mcp", { user: userId, sub: who.subject, agent, method: req.body?.method, tool: req.body?.params?.name });
 
-  const server = new McpServer({ name: "identity-broker", version: "0.4.0" });
+  const server = new McpServer({ name: "identity-broker", version: "0.5.0" });
   const ctx = { user: userId, headers, agent };
 
   server.registerTool(
@@ -169,7 +188,19 @@ app.get("/.well-known/oauth-protected-resource/mcp", prm);
 app.get("/.well-known/jwks.json", async (_req, res) => {
   res.set("Cache-Control", "max-age=60").type("application/jwk-set+json").send(JSON.stringify(await publishedJwks()));
 });
+// Liveness (the process answers) and readiness (vault open, not shutting down) for OpenShift probes.
 app.get("/healthz", (_req, res) => res.json({ ok: true, apps: Object.keys(config.apps).length }));
+// Can the broker write where it keeps consents and the vault? (A read-only or wrongly owned volume
+// would otherwise only show up when someone approves a connector.)
+const storeProblems = [process.env.CONSENT_STORE ?? config.consent.store, process.env.VAULT_STORE ?? "data/vault.json"].flatMap((f) => {
+  try { mkdirSync(dirname(f), { recursive: true }); const probe = `${dirname(f)}/.write-probe-${process.pid}`; writeFileSync(probe, ""); unlinkSync(probe); return []; }
+  catch (e) { return [`${dirname(f)}: ${(e as Error).message}`]; }
+});
+for (const p of storeProblems) error("store-not-writable", { problem: p });
+app.get("/readyz", (_req, res) => {
+  const ready = !draining && !storeProblems.length;
+  res.status(ready ? 200 : 503).json({ ready, ...(storeProblems.length ? { problems: storeProblems } : {}) });
+});
 // The page agent LibreChat loads (via a <script> tag or the extension). Contains no secrets.
 app.use("/agent", express.static(new URL("../frontend", import.meta.url).pathname, { maxAge: "5m" }));
 
@@ -182,9 +213,44 @@ hub.attach(http, "/relay", (token) => verifyRelayToken(token), {
   decide: (u, a, allow, days) => { consent.decide(u, a, allow, days); if (!allow) void pipeline.disconnect(u, a); },
   revoke: (u, a) => { consent.revoke(u, a); void pipeline.disconnect(u, a); },
   state: (u) => consent.state(u).map((x) => ({ ...x, connection: config.apps[x.name] ? pipeline.connection(u, config.apps[x.name]) : undefined })),
-});
+}, { allowedOrigins: relayOrigins, allowQueryToken: config.relay.allowQueryToken });
 
-http.listen(port, () => console.log(`identity-broker on :${port} (MCP /mcp, relay /relay, connect ${publicUrl})`));
+// Every relaxed protection is named at startup, so weak spots are visible but never block anyone.
+const relaxed: string[] = [];
+if (!relayOrigins.length) relaxed.push("relay.allowedOrigins is empty: no browser can connect to the relay (set it to the LibreChat origin)");
+if (relayOrigins.includes("*")) relaxed.push("relay.allowedOrigins is *: any web page can open a relay socket");
+if (config.relay.allowQueryToken) relaxed.push("relay.allowQueryToken is on: tokens may appear in URLs (proxy logs)");
+if (agents) relaxed.push(...agentWarnings(agents));
+const ev = verifier().opts.emailVerified;
+if (ev && ev.default !== "require") relaxed.push(`OIDC_EMAIL_VERIFIED default is ${ev.default}`);
+for (const [iss, m] of Object.entries(ev?.byIssuer ?? {})) if (m !== "require") relaxed.push(`OIDC_EMAIL_VERIFIED is ${m} for ${iss}`);
+for (const a of Object.values(config.apps)) {
+  if (a.oauth?.pkce === "plain" || a.oauth?.pkce === "off") relaxed.push(`${a.name}: oauth.pkce is ${a.oauth.pkce}`);
+  if (a.oauth && a.oauth.matchIdentity === false) relaxed.push(`${a.name}: oauth.matchIdentity is off (any account that signs in is accepted)`);
+  if (a.baseUrl.startsWith("http:")) relaxed.push(`${a.name}: plain http (${a.baseUrl})`);
+}
+for (const r of relaxed) warn("security-relaxed", { setting: r });
+
+http.listen(port, () => log("started", { port, publicUrl, mcp: "/mcp", relay: "/relay", version: "0.5.0" }));
+
+// Graceful shutdown (OpenShift sends SIGTERM): fail readiness, stop taking new work, let refreshes
+// already sent finish and be sealed (a used rotating refresh token must not be lost), then exit.
+const GRACE_MS = Number(process.env.SHUTDOWN_GRACE_SEC ?? 20) * 1000;
+async function shutdown(signal: string) {
+  if (draining) return;
+  draining = true;
+  log("shutdown", { signal, graceSec: GRACE_MS / 1000 });
+  hub.close();
+  http.close();
+  const idle = (async () => { for (const end = Date.now() + GRACE_MS; active > 0 && Date.now() < end;) await new Promise((r) => setTimeout(r, 100)); })();
+  const [left] = await Promise.all([oauth.drain(GRACE_MS), idle]);
+  if (left) warn("shutdown-refresh-unfinished", { count: left });
+  if (active) warn("shutdown-requests-unfinished", { count: active });
+  log("stopped", {});
+  process.exit(0);
+}
+process.on("SIGTERM", () => void shutdown("SIGTERM"));
+process.on("SIGINT", () => void shutdown("SIGINT"));
 
 // --- helpers -------------------------------------------------------------
 

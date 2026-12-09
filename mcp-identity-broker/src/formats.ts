@@ -76,7 +76,7 @@ const html = (raw: string): Doc => ({ kind: "html", root: parseHtml(raw, { block
 
 export function htmlToText(input: string | HTMLElement): string {
   const root = typeof input === "string" ? parseHtml(input, { blockTextElements: { script: false, style: false } }) : input;
-  return root.structuredText.replace(/ /g, " ").replace(/\n{3,}/g, "\n\n").trim();
+  return root.structuredText.replace(/\u00a0/g, " ").replace(/\n{3,}/g, "\n\n").trim();
 }
 
 /**

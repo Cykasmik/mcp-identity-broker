@@ -1,0 +1,39 @@
+# The full live harness: every simulated system, real Keycloak, LibreChat, Vault, Chromium.
+# Nightly, and on demand (Actions > live > Run workflow).
+name: live
+on:
+  schedule:
+    - cron: "17 15 * * *"
+  workflow_dispatch:
+    inputs:
+      stage:
+        description: "Stage to run (3, 4, 5, 6 or all)"
+        default: all
+permissions:
+  contents: read
+jobs:
+  stage:
+    strategy:
+      fail-fast: false
+      matrix:
+        stage: ${{ fromJSON((github.event_name == 'schedule' || inputs.stage == 'all') && '["3","4","5","6"]' || format('["{0}"]', inputs.stage)) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    defaults:
+      run:
+        working-directory: harness
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Simulated PKI (throwaway, never committed)
+        run: ./gen-certs.sh && mkdir -p out && echo "HARNESS_UID=$(id -u)" >> "$GITHUB_ENV"
+      - name: Run stage ${{ matrix.stage }}
+        run: ./run-stage${{ matrix.stage }}.sh 2>&1 | tee out/stage.log; exit ${PIPESTATUS[0]}
+        shell: bash
+      - if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: stage-${{ matrix.stage }}-output
+          path: harness/out/
+          retention-days: 7

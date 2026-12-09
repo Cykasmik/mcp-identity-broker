@@ -2,6 +2,7 @@ import { readFileSync, statSync } from "node:fs";
 import { rootCertificates } from "node:tls";
 import { Agent, type Dispatcher, ProxyAgent, fetch as ufetch } from "undici";
 import type { AppConfig } from "./config.js";
+import { log } from "./log.js";
 
 /**
  * The broker's own HTTP client for direct calls. Adds what legacy estates need and Node's fetch
@@ -32,7 +33,7 @@ export async function ensureCrls(app: Pick<AppConfig, "name" | "tls">): Promise<
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
       const pem = toPem(Buffer.from(await r.arrayBuffer()));
       crls.set(u, { pem, next: Date.now() + CRL_REFRESH_MS });
-      console.log(JSON.stringify({ at: new Date().toISOString(), event: "crl-fetched", app: app.name, url: u }));
+      log("crl-fetched", { app: app.name, url: u });
     } catch (e) {
       if (!hit) throw Object.assign(new Error(`couldn't fetch the revocation list ${u} (${(e as Error).message})`), { cause: { code: "CRL_UNAVAILABLE" } });
       // Keep using the last good CRL a little longer rather than failing every call.
@@ -77,7 +78,7 @@ export function dispatcherFor(app: Pick<AppConfig, "name" | "proxy" | "tls">): D
   if (hit) {
     // Let in-flight requests on the old certificate finish.
     setTimeout(() => void hit.d.close().catch(() => undefined), 30_000).unref();
-    console.log(JSON.stringify({ at: new Date().toISOString(), event: "tls-reloaded", app: app.name }));
+    log("tls-reloaded", { app: app.name });
   }
   dispatchers.set(app.name, { key, d });
   return d;

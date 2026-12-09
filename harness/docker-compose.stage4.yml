@@ -16,7 +16,7 @@ services:
       OIDC_ISSUER: https://sso.internal.test:8443/realms/lab
       OIDC_CLIENT_ID: librechat,broker-tests
       NODE_EXTRA_CA_CERTS: /certs/ca.crt
-    volumes: ["./apps.stage4.yaml:/config/apps.stage4.yaml:ro", "./certs/ca.crt:/certs/ca.crt:ro", "broker-data:/data", "./out:/out"]
+    volumes: ["./apps.stage4.yaml:/config/apps.stage4.yaml:ro", "./certs/ca.crt:/certs/ca.crt:ro", "broker-data:/var/lib/broker", "./out:/out"]
   pkiapps:
     environment: { LIBRECHAT_ORIGIN: "https://page.lab.test,https://chat.lab.test" }
     networks: { lab: { aliases: [records.internal.test, claims.internal.test, nocors.internal.test, strict.internal.test, cm9.internal.test, saml.internal.test, oidc.internal.test, kerb.internal.test, session.internal.test, html.internal.test, pkiapps.internal.test,

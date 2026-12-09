@@ -1,0 +1,41 @@
+# Base for running the broker on OpenShift next to LibreChat. Reference it from your own overlay
+# (e.g. the one you use for LibreChat) and patch names, hosts, image and secrets there:
+#
+#   resources:
+#     - <path or git URL>/deploy/base
+#   images:
+#     - name: mcp-identity-broker
+#       newName: mirror.example.com/ai/mcp-identity-broker
+#       newTag: "0.5.0"
+#   configMapGenerator:
+#     - name: mcp-identity-broker-config
+#       behavior: replace
+#       files: [apps.yaml]
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+labels:
+  - pairs:
+      app.kubernetes.io/part-of: librechat
+    includeSelectors: false
+    includeTemplates: true
+resources:
+  - deployment.yaml
+  - service.yaml
+  - route.yaml
+  - pvc.yaml
+  - networkpolicy.yaml
+configMapGenerator:
+  - name: mcp-identity-broker-config
+    files:
+      - apps.yaml
+  - name: mcp-identity-broker-env
+    literals:
+      - BROKER_PUBLIC_URL=https://broker.apps.example.com
+      - OIDC_ISSUER=https://sso.example.com/realms/main
+      - OIDC_CLIENT_ID=librechat
+      - BROKER_RESOURCE=https://broker.apps.example.com/mcp
+      - RELAY_ALLOWED_ORIGINS=https://chat.apps.example.com
+      - NODE_EXTRA_CA_CERTS=/etc/pki/broker/ca-bundle.crt
+images:
+  - name: mcp-identity-broker
+    newTag: "0.5.0"

@@ -1,5 +1,6 @@
 import { createPrivateKey, createPublicKey, type KeyObject, sign as nodeSign } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { log, warn } from "./log.js";
 
 /**
  * Keys the broker signs with: private_key_jwt client assertions and actor tokens for agents.
@@ -121,7 +122,7 @@ class TransitSigner implements Signer {
         if (!this.seen.has(v)) {
           // Versions that existed at startup count as already published.
           this.seen.set(v, this.started ? Date.now() : 0);
-          if (this.started) console.log(JSON.stringify({ at: new Date().toISOString(), event: "signing-key-published", key: this.key, version: v }));
+          if (this.started) log("signing-key-published", { key: this.key, version: v });
         }
       this.started = true;
       this.meta = { at: Date.now(), k };
@@ -184,7 +185,7 @@ export async function publishedJwks(): Promise<{ keys: JsonWebKey[] }> {
   const out = new Map<string, JsonWebKey>();
   for (const s of signers.values()) {
     try { for (const k of await s.jwks()) out.set(String((k as { kid?: string }).kid), k); }
-    catch (e) { console.warn(JSON.stringify({ at: new Date().toISOString(), event: "jwks-key-unavailable", signer: s.name, error: (e as Error).message })); }
+    catch (e) { warn("jwks-key-unavailable", { signer: s.name, error: e }); }
   }
   return { keys: [...out.values()] };
 }

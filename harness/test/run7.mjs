@@ -35,9 +35,11 @@ async function token(user, scope = "openid email profile mcp-tools") {
   if (!j.access_token) throw new Error(`no token for ${user}: ${JSON.stringify(j)}`);
   return j.access_token;
 }
-async function mcp(tok, agent) {
+// What LibreChat sends per MCP server entry: the agent's key from its own environment.
+const AGENT_KEYS = { assistant: "assistant-agent-key-NOT-SECRET", research: "research-agent-key-NOT-SECRET" };
+async function mcp(tok, agent = "assistant", extra = {}) {
   const client = new Client({ name: "stage6", version: "1" });
-  const headers = { authorization: `Bearer ${tok}`, ...(agent ? { "x-agent-id": agent } : {}) };
+  const headers = { authorization: `Bearer ${tok}`, ...(agent ? { "x-agent-key": AGENT_KEYS[agent] } : {}), ...extra };
   await client.connect(new StreamableHTTPClientTransport(new URL(`${BROKER}/mcp`), { requestInit: { headers } }));
   return {
     call: async (name, args = {}) => { const r = await client.callTool({ name, arguments: args }, undefined, { timeout: 180000 }); return { ...r, text: r.content.map((c) => c.text).join("\n") }; },
@@ -124,8 +126,13 @@ const [ta, tb, tc, td] = [await token("alice"), await token("bob"), await token(
 const alice = await mcp(ta), bob = await mcp(tb), carol = await mcp(tc), dave = await mcp(td);
 const aliceResearch = await mcp(ta, "research");
 let rogue = "";
-try { const x = await mcp(ta, "unregistered-bot"); await x.call("connectors"); rogue = "accepted"; } catch (e) { rogue = String(e.message); }
-check("an agent id the broker doesn't know -> refused (not treated as the default agent)", /403|Unknown agent/i.test(rogue), rogue);
+try { const x = await mcp(ta, null, { "x-agent-key": "guessed-key" }); await x.call("connectors"); rogue = "accepted"; } catch (e) { rogue = String(e.message); }
+check("a wrong agent key -> refused (not treated as the default agent)", /403|Unknown agent key/i.test(rogue), rogue);
+// Someone calling the broker directly with their own token, claiming the trusted agent by name:
+const claimer = await mcp(ta, null, { "x-agent-id": "assistant" });
+const claimed = await claimer.call("connectors");
+await claimer.close();
+check("claiming the assistant agent by name without its key -> acts as the least-trusted agent (research)", /Acting agent: research/.test(claimed.text), claimed.text.slice(0, 300));
 
 console.log("--- one consent dialog for every new connector");
 const A = await browser("alice", ta);
@@ -261,7 +268,7 @@ body = ropc ? await ropc.locator("body").innerText().catch(() => "") : "";
 r = await alice.call("search", { query: "warehouse", sources: ["old-ropc"] });
 check("password grant: connected, alice's data", /is connected/.test(body) && /\[oldauth as alice\]/.test(titles(r, "old-ropc")), `${body} ${r.text}`);
 const v6 = existsSync("/out/vault6.json") ? readFileSync("/out/vault6.json", "utf8") : "";
-check("vault holds no password or token in the clear (password grant kept only the tokens, sealed)", v6.length > 100 && !/NOT-SECRET|alice-legacy|access_token|eyJ/.test(v6));
+check("vault holds no password or token in the clear (password grant kept only the tokens, sealed)", v6.length > 100 && !/NOT-SECRET|alice-legacy|access_token|eyJ[\w-]{8,}\.[\w-]{8,}\./.test(v6));
 
 console.log("--- two proxies in a row");
 popup = await clickConnect(A, "chained-app");

@@ -1,0 +1,22 @@
+# Only the router (browsers) and LibreChat may reach the broker. Egress is left to your cluster
+# policy: the broker needs your IdP, the apps in apps.yaml, and (if used) Vault and proxies.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: mcp-identity-broker
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: mcp-identity-broker
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              policy-group.network.openshift.io/ingress: ""
+        # Patch this to match your LibreChat pods' labels.
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: librechat
+      ports:
+        - port: 8080

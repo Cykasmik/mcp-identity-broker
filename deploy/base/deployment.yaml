@@ -1,0 +1,91 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mcp-identity-broker
+spec:
+  # One replica: the vault and consent store are files on one volume (ReadWriteOnce).
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: mcp-identity-broker
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: mcp-identity-broker
+    spec:
+      automountServiceAccountToken: false
+      # Long enough for refreshes in flight to finish and be sealed (SHUTDOWN_GRACE_SEC, default 20).
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: broker
+          image: mcp-identity-broker
+          ports:
+            - name: http
+              containerPort: 8080
+          envFrom:
+            - configMapRef:
+                name: mcp-identity-broker-env
+            # JWT_SECRET (LibreChat's), BROKER_VAULT_KEY or the Vault/KMS settings, agent keys,
+            # client secrets named in apps.yaml. Create it yourself; it is never generated here.
+            - secretRef:
+                name: mcp-identity-broker-secrets
+          env:
+            - name: APPS_CONFIG
+              value: /etc/broker/apps.yaml
+          volumeMounts:
+            - name: config
+              mountPath: /etc/broker
+              readOnly: true
+            - name: data
+              mountPath: /var/lib/broker
+            - name: ca-bundle
+              mountPath: /etc/pki/broker
+              readOnly: true
+            # Private keys and certificates named in apps.yaml (private_key_jwt, mTLS, SPIFFE SVIDs).
+            - name: keys
+              mountPath: /run/secrets
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+          readinessProbe:
+            httpGet: { path: /readyz, port: http }
+            periodSeconds: 5
+          livenessProbe:
+            httpGet: { path: /healthz, port: http }
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          resources:
+            requests: { cpu: 100m, memory: 256Mi }
+            limits: { memory: 768Mi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+      volumes:
+        - name: config
+          configMap:
+            name: mcp-identity-broker-config
+        - name: data
+          persistentVolumeClaim:
+            claimName: mcp-identity-broker-data
+        - name: ca-bundle
+          configMap:
+            # Your internal CA bundle (in OpenShift, a ConfigMap labelled
+            # config.openshift.io/inject-trusted-cabundle=true gets the cluster's trusted CAs).
+            name: mcp-identity-broker-ca
+            optional: true
+        - name: keys
+          secret:
+            secretName: mcp-identity-broker-keys
+            optional: true
+        - name: tmp
+          emptyDir:
+            medium: Memory
+            sizeLimit: 16Mi

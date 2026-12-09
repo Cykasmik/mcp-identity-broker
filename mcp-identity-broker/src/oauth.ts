@@ -8,6 +8,7 @@ import { fetchFor } from "./httpx.js";
 import { signer, signJwt } from "./keys.js";
 import { get } from "./map.js";
 import type { Vault } from "./vault.js";
+import { log } from "./log.js";
 
 /**
  * OAuth 2.x / OIDC for apps behind an authorization server, acting as the person:
@@ -39,7 +40,6 @@ const fresh = (t: { exp: number; iat?: number }) => t.exp - Math.min(30, Math.ma
 const subtle = webcrypto.subtle as unknown as SubtleCrypto;
 const slot = (app: string) => `oauth:${app}`;
 const now = () => Math.floor(Date.now() / 1000);
-const CIBA = "urn:openid:params:grant-type:ciba";
 
 export interface AgentIdentity { id: string; issuer: string; signingKey?: string }
 
@@ -57,6 +57,22 @@ export class OAuthManager {
               private readonly agentOf: (name: string | undefined) => AgentIdentity | undefined = () => undefined) {}
 
   private get redirectUri() { return `${this.tickets.publicUrl}/oauth/callback`; }
+
+  /**
+   * Shutdown: wait (up to `ms`) for refreshes already sent to finish and be sealed in the vault.
+   * A rotating refresh token used but not yet stored would otherwise be lost, ending the person's
+   * connection. Returns how many were still running when time ran out.
+   */
+  async drain(ms: number): Promise<number> {
+    const running = [...this.refreshing.values(), ...this.cibaBusy.values()];
+    if (!running.length) return 0;
+    let left = running.length;
+    await Promise.race([
+      Promise.allSettled(running.map((p) => p.finally(() => left--))),
+      new Promise((r) => setTimeout(r, ms).unref()),
+    ]);
+    return left;
+  }
 
   // ---- client configuration ----------------------------------------------------------------
   config(app: AppConfig): Promise<oc.Configuration> {
@@ -506,7 +522,6 @@ export class OAuthManager {
 // ---- helpers -------------------------------------------------------------------------------------
 const title = (a: AppConfig) => a.title ?? a.name;
 const shortTitle = (a: AppConfig) => title(a).replace(/\s*\(.*$/, "").slice(0, 40);
-const log = (event: string, extra: Record<string, unknown>) => console.log(JSON.stringify({ at: new Date().toISOString(), event, ...extra }));
 export const union = (a: string, b: string) => [...new Set(`${a} ${b}`.split(/\s+/).filter(Boolean))].join(" ");
 export const approvalCode = () => String(randomInt(1000, 10000));
 

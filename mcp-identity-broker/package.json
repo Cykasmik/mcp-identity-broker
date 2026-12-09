@@ -1,12 +1,14 @@
 {
   "name": "mcp-identity-broker",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "Per-user identity broker exposing legacy apps to LibreChat over MCP. Each user is acted-as via their own credential, never a shared service account.",
   "type": "module",
   "scripts": {
     "build": "tsc",
     "start": "node dist/server.js",
-    "dev": "tsx watch src/server.ts"
+    "dev": "tsx watch src/server.ts",
+    "typecheck": "tsc --noEmit",
+    "lint": "eslint src"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.12.0",
@@ -19,13 +21,20 @@
     "unpdf": "^3.0.0",
     "ws": "^8.18.0",
     "yaml": "^2.5.0",
-    "zod": "^3.23.8"
+    "zod": "^4.6.7"
   },
   "devDependencies": {
+    "@eslint/js": "^9.15.0",
     "@types/express": "^4.17.21",
     "@types/node": "^22.0.0",
     "@types/ws": "^8.5.12",
+    "eslint": "^9.15.0",
     "tsx": "^4.19.0",
-    "typescript": "^5.6.0"
+    "typescript": "^5.6.0",
+    "typescript-eslint": "^8.15.0"
+  },
+  "license": "Apache-2.0",
+  "engines": {
+    "node": ">=22"
   }
 }

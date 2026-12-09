@@ -4,9 +4,11 @@
 #   takes the user's identity from it. Requires OPENID_REUSE_TOKENS=true in LibreChat's .env,
 #   and LibreChat v0.8.8 or later (v0.8.7 does not forward it on tool calls).
 # - X-User-Id is informational only; the broker does not trust it.
-# - X-Agent-Id names the AI agent acting for the person (see agents: in apps.yaml). Set it here,
-#   per MCP server entry, never from the model. A second entry with another X-Agent-Id gives a
-#   second agent its own app allowlist through the same broker.
+# - X-Agent-Key proves which AI agent is acting for the person (see agents: in apps.yaml). The key
+#   comes from LibreChat's own environment (${...}), which people never see, so nobody can claim a
+#   more trusted agent by calling the broker directly. A call without a valid key acts as the
+#   broker's default (least-trusted) agent. A second entry with another key gives a second agent
+#   its own app allowlist through the same broker.
 # - With BROKER_RESOURCE set on the broker, the token must name the broker in its audience and
 #   carry the required scope (e.g. an optional "mcp-tools" client scope with an audience mapper
 #   for https://broker.internal.example.com/mcp in Keycloak, requested at LibreChat sign-in).
@@ -22,7 +24,7 @@ mcpServers:
     headers:
       Authorization: "Bearer {{LIBRECHAT_OPENID_ACCESS_TOKEN}}"
       X-User-Id: "{{LIBRECHAT_USER_ID}}"
-      X-Agent-Id: assistant
+      X-Agent-Key: "${ASSISTANT_AGENT_KEY}"
       X-Confluence-PAT: "{{CONFLUENCE_PAT}}"
     customUserVars:
       CONFLUENCE_PAT:
@@ -38,7 +40,7 @@ mcpServers:
   #   url: https://broker.internal.example.com/mcp
   #   headers:
   #     Authorization: "Bearer {{LIBRECHAT_OPENID_ACCESS_TOKEN}}"
-  #     X-Agent-Id: research
+  #     X-Agent-Key: "${RESEARCH_AGENT_KEY}"
   #   timeout: 120000
 
 # The relay agent must also be loaded on the LibreChat page (see README "Putting the relay

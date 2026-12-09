@@ -35,9 +35,9 @@ Test users are `alice` and `bob`, and in stage 6 `carol` and `dave`, whose certi
 
 | Stage | Run | Proves |
 |---|---|---|
-| **6: agents, MCP authorization, PKI, JWKS** | `./run-stage6.sh` | 48 unit checks, then 47 live checks: RFC 9728 metadata and audience/scope checks on the broker; actor tokens naming the agent and the person-plus-agent intersection; per-agent allowlists; `insufficient_scope` re-exchange and the incremental-scope link; public client with PKCE + DPoP; device code; CIBA to a phone; per-request approval in the tab and on the phone; a PingAccess-style gateway ignoring a forged identity header; a revoked server certificate (CRL); the worst OAuth server and the password grant; two proxies in a row; SPIFFE SVID rotation without restart; a TLS-terminating gateway with chain + OCSP (good and revoked certificates); Keycloak key rotation to ES256; KMS (Vault Transit) envelope encryption and signing-key rotation with pre-publication in the broker's JWKS. `KEEP=1` leaves the stack up |
-| **5: every sign-in method** | `./run-stage5.sh` | 48 unit checks, then 53 live checks from the best to the worst: token exchange and on-behalf-of with no prompt; OAuth 2.1 at the simulated Ping through the agent's Connect button (PAR, DPoP, `private_key_jwt`); someone else's sign-in link refused; classic OAuth with no discovery, account picker and 20 s tokens that refresh and rotate; `tls_client_auth` with certificate-bound tokens and TOTP; step-up to a passkey; Basic, Digest, form login, API-key login and a proxied app, with sessions renewed; SharePoint digest, WebForms viewstate; through the extension an XSRF cookie, an MFA page the person finishes in the tab shown, and a single-page app's own token; revoking consent revokes the grant; with the browser closed, every direct method still answers |
-| **4: edge cases** | `./run-stage4.sh` | 48 unit checks, then 52 end-to-end checks with real Keycloak tokens and Chromium: consent, user tokens, every app above through the page relay, then again through the broker extension. `KEEP=1` leaves the stack up |
+| **6: agents, MCP authorization, PKI, JWKS** | `./run-stage6.sh` | 57 unit checks, then 48 live checks: RFC 9728 metadata and audience/scope checks on the broker; agents proven by key (claimed names ignored, wrong keys refused); actor tokens naming the agent and the person-plus-agent intersection; per-agent allowlists; `insufficient_scope` re-exchange and the incremental-scope link; public client with PKCE + DPoP; device code; CIBA to a phone; per-request approval in the tab and on the phone; a PingAccess-style gateway ignoring a forged identity header; a revoked server certificate (CRL); the worst OAuth server and the password grant; two proxies in a row; SPIFFE SVID rotation without restart; a TLS-terminating gateway with chain + OCSP (good and revoked certificates); Keycloak key rotation to ES256; KMS (Vault Transit) envelope encryption and signing-key rotation with pre-publication in the broker's JWKS. `KEEP=1` leaves the stack up |
+| **5: every sign-in method** | `./run-stage5.sh` | 57 unit checks, then 53 live checks from the best to the worst: token exchange and on-behalf-of with no prompt; OAuth 2.1 at the simulated Ping through the agent's Connect button (PAR, DPoP, `private_key_jwt`); someone else's sign-in link refused; classic OAuth with no discovery, account picker and 20 s tokens that refresh and rotate; `tls_client_auth` with certificate-bound tokens and TOTP; step-up to a passkey; Basic, Digest, form login, API-key login and a proxied app, with sessions renewed; SharePoint digest, WebForms viewstate; through the extension an XSRF cookie, an MFA page the person finishes in the tab shown, and a single-page app's own token; revoking consent revokes the grant; with the browser closed, every direct method still answers |
+| **4: edge cases** | `./run-stage4.sh` | 57 unit checks, then 52 end-to-end checks with real Keycloak tokens and Chromium: consent, user tokens, every app above through the page relay, then again through the broker extension. `KEEP=1` leaves the stack up |
 | **3: SSO** | `./run-stage3.sh` | Certificate login to Keycloak, real LibreChat over OIDC, the consent dialog inside LibreChat, the relay agent finding its own token, search and fetch as each person, Content Manager, and 7 attacks on caller authentication |
 | 2: LibreChat UI | `COMPOSE_FILE=docker-compose.yml:docker-compose.stage2.yml docker compose run --rm tester node t/run2.mjs` | The chat UI driving the broker with email login |
 | 1: direct MCP | `docker compose run --rm tester` | Broker behaviour over raw MCP |
@@ -45,6 +45,16 @@ Test users are `alice` and `bob`, and in stage 6 `carol` and `dave`, whose certi
 `run-stage3.sh` defaults to LibreChat `v0.8.8-rc4` with `OPENID_REUSE_TOKENS=true`. Override with `LIBRECHAT_TAG=...`. On `v0.8.7`, tool calls fail because LibreChat doesn't forward the token.
 
 > Stages 1 and 2 predate the broker's token authentication: they identify users by `X-User-Id` or by email login, which the secured broker now rejects. They're kept for reference; stage 3 is the current suite.
+
+## Offline (OpenShift-style) smoke test
+
+`offline/smoke.sh [image]` runs the production image the way OpenShift does: an arbitrary UID in group 0,
+a read-only root filesystem, a writable volume only at `/var/lib/broker`, and **no network**. An egress
+guard preloaded into Node records any attempt to resolve or connect to a host the config doesn't name.
+`offline/static-scan.sh` checks the shipped code names no outside host. Both run in CI on every push.
+
+The harness itself runs the same production image (as your UID, so it can write `./out`). Set
+`HARNESS_UID` if yours isn't 1000.
 
 ## App compatibility checks
 

@@ -4,6 +4,7 @@ import type { AppConfig } from "./config.js";
 import { esc, page, type Tickets } from "./connect.js";
 import { BrokerError } from "./errors.js";
 import type { Vault } from "./vault.js";
+import { log } from "./log.js";
 
 /**
  * Apps that only know usernames and passwords (Basic, Digest, login forms, API-key logins).
@@ -106,7 +107,7 @@ export class PasswordManager {
       const c: Creds = { username: String(req.body.username ?? "") || undefined, password: String(req.body.password ?? "") || undefined };
       this.vault.set(t.user, slot(app.name), c);
       this.digest.delete(`${t.user}\0${app.name}`);
-      console.log(JSON.stringify({ at: new Date().toISOString(), event: "password-saved", user: t.user, app: app.name }));
+      log("password-saved", { user: t.user, app: app.name });
       this.onConnected(t.user, app.name);
       res.set("Cache-Control", "no-store").type("html").send(page("Connected", `<h1>${esc(app.title ?? app.name)} is connected</h1><p>You can close this window and go back to LibreChat.</p>`, 2500));
     });
