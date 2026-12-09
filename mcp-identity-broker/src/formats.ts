@@ -87,7 +87,7 @@ export function classifyPage(doc: Doc, title: string, app: string, url: string):
   if (doc.kind !== "html") return null;
   const raw = doc.raw.slice(0, 200_000);
   const gateway = ssoGateway(raw, url);
-  if (gateway || /<input[^>]+type=["']?password/i.test(raw) || /j_security_check|login\.fcc|pkmslogin|SAMLRequest|SAMLResponse|name=["']?wresult/i.test(raw))
+  if (gateway || /<input[^>]+(type=["']?password|autocomplete=["']?one-time-code)/i.test(raw) || /j_security_check|login\.fcc|pkmslogin|SAMLRequest|SAMLResponse|name=["']?wresult/i.test(raw))
     return new BrokerError("login_required", `${title} wants you to sign in${gateway ? ` (${gateway})` : ""}. Open ${url.split("?")[0]} in a browser tab, sign in, then ask again.`, app, { loginUrl: url });
   if (/X-UA-Compatible[^>]+IE=(5|7|8|9|10|EmulateIE)/i.test(raw) || /new\s+ActiveXObject|document\.all\s*&&|<object[^>]+classid=/i.test(raw))
     return new BrokerError("unsupported", `${title} is an Internet Explorer-era page (IE mode / ActiveX). It returned a page, not data, so it can't be read this way.`, app);

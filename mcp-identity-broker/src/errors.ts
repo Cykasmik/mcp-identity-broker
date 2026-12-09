@@ -12,6 +12,9 @@ export type ErrorKind =
   | "unreachable"        // network / TLS / certificate not presented
   | "mixed_content"      // http:// app, https:// page
   | "login_required"     // SSO / login page / expired session
+  | "connect_required"   // OAuth / password app the person hasn't connected yet (or the grant ended)
+  | "step_up_required"   // app wants a stronger sign-in (MFA, passkey) than the person's token carries
+  | "interaction_required" // sign-in needs the person (MFA prompt, account picker) and they didn't finish it
   | "cert_renegotiation" // cert requested mid-connection (IIS per-folder), fails on TLS 1.3
   | "windows_login"      // Kerberos/NTLM challenge the browser couldn't answer
   | "denied"             // 403 as the person: not entitled

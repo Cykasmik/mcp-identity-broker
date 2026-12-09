@@ -21,4 +21,17 @@ for (const u of await adm("GET", "/users")) {
   await adm("PUT", `/users/${u.id}`, { ...u, emailVerified: true, firstName: u.firstName || u.username, lastName: u.lastName || "Lab", requiredActions: [] });
   await adm("PUT", `/users/${u.id}/reset-password`, { type: "password", value: `${u.username}-lab-password`, temporary: false });
 }
+// Stage 5: Keycloak standard token exchange (RFC 8693). The broker (client broker-te) exchanges
+// the person's token for one with audience kc-records-api. Subject tokens must name broker-te
+// in their audience, and broker-te must be able to hold the kc-records-api audience.
+const findClient = async (id) => (await adm("GET", `/clients?clientId=${id}`))[0];
+await adm("POST", "/clients", { clientId: "kc-records-api", publicClient: false, bearerOnly: true, standardFlowEnabled: false });
+await adm("POST", "/clients", { clientId: "broker-te", publicClient: false, secret: "broker-te-secret-NOT-REAL", standardFlowEnabled: false,
+  directAccessGrantsEnabled: false, serviceAccountsEnabled: false, attributes: { "standard.token.exchange.enabled": "true" } });
+const aud = (target) => ({ name: `aud-${target}`, protocol: "openid-connect", protocolMapper: "oidc-audience-mapper",
+  config: { "included.client.audience": target, "access.token.claim": "true", "id.token.claim": "false" } });
+for (const [client, target] of [["broker-te", "kc-records-api"], ["broker-tests", "broker-te"], ["librechat", "broker-te"]]) {
+  const c = await findClient(client);
+  if (c && !(c.protocolMappers ?? []).some((m) => m.name === `aud-${target}`)) await adm("POST", `/clients/${c.id}/protocol-mappers/models`, aud(target));
+}
 console.log("keycloak ready; browserFlow =", (await adm("GET", "")).browserFlow);

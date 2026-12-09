@@ -9,13 +9,28 @@ import { Pipeline } from "./pipeline.js";
 import { ConsentStore } from "./consent.js";
 import { BrokerError, describeError } from "./errors.js";
 import { RelayHub } from "./relay/hub.js";
+import { Tickets } from "./connect.js";
+import { OAuthManager } from "./oauth.js";
+import { PasswordManager } from "./password.js";
+import { Vault } from "./vault.js";
 
 const config = loadConfig(process.env.APPS_CONFIG ?? "apps.yaml");
+const port = Number(process.env.PORT ?? 3080);
+const publicUrl = (process.env.BROKER_PUBLIC_URL ?? config.publicUrl ?? `http://localhost:${port}`).replace(/\/+$/, "");
 const hub = new RelayHub(config.relay.timeoutMs);
 const consent = new ConsentStore(process.env.CONSENT_STORE ?? config.consent.store, config.consent.days, config.apps);
-const pipeline = new Pipeline(config, hub, consent);
+const vault = new Vault(process.env.VAULT_STORE ?? "data/vault.json");
+const tickets = new Tickets(publicUrl);
+const connected = (user: string, appName: string) => hub.notify(user, { type: "connected", app: appName });
+const oauth = new OAuthManager(config.apps, vault, tickets, connected);
+const passwords = new PasswordManager(config.apps, vault, tickets, connected);
+const pipeline = new Pipeline(config, hub, consent, oauth, passwords);
 
 const app = express();
+app.set("trust proxy", false);
+// Connect pages (OAuth sign-in start/finish, password entry) open in the person's own browser.
+oauth.routes(app);
+passwords.routes(app);
 app.use(express.json({ limit: "1mb" }));
 
 /**
@@ -92,7 +107,7 @@ app.post("/mcp", async (req, res) => {
       const c = pipeline.connectors(userId);
       const lines = [
         `Browser connected to broker: ${c.browserConnected ? "yes" : "no"}${c.extension ? " (with extension)" : ""}`,
-        ...c.apps.map((a) => `- ${a.name}: ${a.title} <${a.url}> — signs in with ${a.signIn}; approval: ${a.consent}`),
+        ...c.apps.map((a) => `- ${a.name}: ${a.title} <${a.url}> — signs in with ${a.signIn}; connection: ${a.connection}; approval: ${a.consent}`),
       ];
       return { content: [{ type: "text", text: lines.join("\n") }], structuredContent: c };
     },
@@ -106,12 +121,14 @@ app.post("/mcp", async (req, res) => {
     },
     async ({ sources }) => {
       const r = pipeline.requestConsent(userId, sources);
-      const text = !r.apps.length
+      const links = pipeline.connectLinks(userId, sources);
+      const lines = [!r.apps.length
         ? "Those connectors are already approved (or don't exist)."
         : r.shown
           ? `An approval prompt for ${r.apps.join(", ")} is open in the person's LibreChat tab. Ask them to approve it, then try again.`
-          : `The person's browser isn't connected to the broker. Ask them to refresh LibreChat; the approval prompt for ${r.apps.join(", ")} will appear.`;
-      return { content: [{ type: "text", text }], structuredContent: r };
+          : `The person's browser isn't connected to the broker. Ask them to refresh LibreChat; the approval prompt for ${r.apps.join(", ")} will appear.`];
+      for (const l of links) lines.push(`${l.name} also needs the person to sign in to it once: ${l.url}`);
+      return { content: [{ type: "text", text: lines.join("\n") }], structuredContent: { ...r, connect: links } };
     },
   );
 
@@ -129,10 +146,14 @@ const http = createServer(app);
 
 // The browser relay shares the same HTTP server, on /relay.
 // Replace the default verifier with one that validates a LibreChat session token.
-hub.attach(http, "/relay", (token) => verifyRelayToken(token), consent);
+// Withdrawing consent also ends the connection: OAuth grants are revoked, saved passwords and sessions dropped.
+hub.attach(http, "/relay", (token) => verifyRelayToken(token), {
+  decide: (u, a, allow, days) => { consent.decide(u, a, allow, days); if (!allow) void pipeline.disconnect(u, a); },
+  revoke: (u, a) => { consent.revoke(u, a); void pipeline.disconnect(u, a); },
+  state: (u) => consent.state(u).map((x) => ({ ...x, connection: config.apps[x.name] ? pipeline.connection(u, config.apps[x.name]) : undefined })),
+});
 
-const port = Number(process.env.PORT ?? 3080);
-http.listen(port, () => console.log(`identity-broker on :${port} (MCP /mcp, relay /relay)`));
+http.listen(port, () => console.log(`identity-broker on :${port} (MCP /mcp, relay /relay, connect ${publicUrl})`));
 
 // --- helpers -------------------------------------------------------------
 

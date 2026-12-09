@@ -1,0 +1,13 @@
+{
+  "name": "sim-ping",
+  "private": true,
+  "type": "module",
+  "description": "SIMULATED PingFederate-style OAuth 2.1 / OIDC authorization server (test double built on the open-source oidc-provider)",
+  "dependencies": {
+    "@simplewebauthn/browser": "^13.0.0",
+    "@simplewebauthn/server": "^13.0.0",
+    "express": "^4.21.0",
+    "jose": "^6.0.0",
+    "oidc-provider": "^9.0.0"
+  }
+}

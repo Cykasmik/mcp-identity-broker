@@ -27,7 +27,27 @@ const HOSTS = {
   "smlogin.internal.test":  { mode: "smlogin",   cors: "full" },   // SiteMinder login form, 200
   "multi.internal.test":    { mode: "multi",     cors: "full" },   // needs the person's Ops certificate
   "portal.internal.test":   { mode: "portal",    cors: "full" },   // HTML-only search UI
+  // Stage 5: multi-step web apps (all still behind mTLS)
+  "sharepoint.internal.test": { mode: "sharepoint", cors: "full" }, // POST needs X-RequestDigest from /_api/contextinfo
+  "webforms.internal.test":   { mode: "webforms",   cors: "full" }, // ASP.NET postback: __VIEWSTATE + __EVENTVALIDATION
+  "xsrf.internal.test":       { mode: "xsrf",       cors: "full" }, // XSRF-TOKEN cookie must be echoed as X-XSRF-TOKEN
+  "mfasession.internal.test": { mode: "mfasession", cors: "full" }, // session cookie only after a TOTP sign-in page
 };
+const TOTP_SEEDS = { alice: "alice-totp-seed-NOT-SECRET", bob: "bob-totp-seed-NOT-SECRET" };
+function totp(seed, t = Date.now()) {
+  const ctr = Buffer.alloc(8); ctr.writeBigUInt64BE(BigInt(Math.floor(t / 30000)));
+  const h = require("node:crypto").createHmac("sha1", Buffer.from(seed)).update(ctr).digest();
+  const o = h[h.length - 1] & 0xf;
+  return String((h.readUInt32BE(o) & 0x7fffffff) % 1_000_000).padStart(6, "0");
+}
+const rnd = () => require("node:crypto").randomBytes(18).toString("base64url");
+const digests = new Map();   // sharepoint form digest -> { cn, exp }
+const viewstates = new Map(); // webforms viewstate -> { cn, ev }
+const xsrfTokens = new Map(); // xsrf token -> cn
+const mfaSessions = new Map(); // MFASESSION -> cn
+const cookieVal = (cookie, name) => (new RegExp(`(?:^|;\\s*)${name}=([^;]+)`).exec(cookie) || [])[1];
+const MULTI = ["sharepoint", "webforms", "xsrf", "mfasession"];
+const ITEMS = [{ id: "M-1", title: "Depot maintenance schedule", acl: ["alice", "bob"] }, { id: "M-2", title: "Depot security review (restricted)", acl: ["alice"] }];
 const RECORDS = [
   { id: "REC-1001", title: "Roadmap briefing pack", snippet: "Briefing on the platform roadmap", acl: ["alice", "bob"] },
   { id: "REC-2002", title: "Restricted: roadmap risk register", snippet: "Protected risk items", acl: ["alice"] },
@@ -59,6 +79,7 @@ https.createServer({
   ca: fs.readFileSync("/certs/ca.crt"), requestCert: true, rejectUnauthorized: true,
 }, async (req, res) => {
   const host = (req.headers.host || "").split(":")[0];
+  const hostPort = req.headers.host || host;
   const cfg = HOSTS[host];
   const cn = req.socket.getPeerCertificate()?.subject?.CN;
   const u = new URL(req.url, `https://${host}`);
@@ -77,7 +98,7 @@ https.createServer({
     if (cfg.cors === "full") cors["access-control-allow-headers"] = req.headers["access-control-request-headers"] || "";
     res.writeHead(204, cors); return res.end();
   }
-  if (req.method !== "GET" && cfg.mode !== "soap") return send(res, 405, { error: "read-only" }, cors);
+  if (req.method !== "GET" && cfg.mode !== "soap" && !MULTI.includes(cfg.mode)) return send(res, 405, { error: "read-only" }, cors);
   const match = (text, q) => text.toLowerCase().includes((q || "").toLowerCase());
   const cookie = req.headers.cookie || "";
   if (cfg.mode === "saml") {
@@ -150,6 +171,83 @@ https.createServer({
     const r = m && ROWS.find((x) => String(x.id) === m[1]);
     if (r) return html(res, 200, `<!doctype html><html><head><title>${r.title}</title><script>track()</script></head><body><nav>Home</nav><main><h1>${r.title}</h1><p>${r.sum}. Visible to ${cn}.</p></main></body></html>`, cors);
     return html(res, 404, "<html><body>Not found</body></html>", cors);
+  }
+  const visible = (q) => ITEMS.filter((r) => r.acl.includes(cn) && match(r.title, q));
+  if (cfg.mode === "sharepoint") {
+    if (req.method === "POST" && u.pathname === "/sites/ops/_api/contextinfo") {
+      const d = `0x${require("node:crypto").randomBytes(32).toString("hex").toUpperCase()},${new Date().toUTCString()}`;
+      digests.set(d, { cn, exp: Date.now() + 30000 });
+      return send(res, 200, { d: { GetContextWebInformation: { __metadata: { type: "SP.ContextWebInformation" }, FormDigestTimeoutSeconds: 30, FormDigestValue: d, WebFullUrl: `https://${hostPort}/sites/ops` } } }, cors);
+    }
+    if (req.method === "POST" && u.pathname === "/sites/ops/_api/search/postquery") {
+      const dg = digests.get(req.headers["x-requestdigest"]);
+      if (!dg || dg.cn !== cn || dg.exp < Date.now())
+        return send(res, 403, { error: { code: "-2130575251, Microsoft.SharePoint.SPException", message: { lang: "en-US", value: "The security validation for this page is invalid and might be corrupted. Please use your web browser's Back button to try your operation again." } } }, cors);
+      let q = ""; try { q = JSON.parse(await readBody(req)).request.Querytext; } catch {}
+      const rows = visible(q).map((r) => ({ Cells: { results: [{ Key: "Title", Value: r.title, ValueType: "Edm.String" }, { Key: "Path", Value: `https://${hostPort}/sites/ops/_api/items/${r.id}`, ValueType: "Edm.String" }, { Key: "HitHighlightedSummary", Value: `<c0>${r.title}</c0> <ddd/>`, ValueType: "Edm.String" }] } }));
+      return send(res, 200, { d: { postquery: { __metadata: { type: "Microsoft.Office.Server.Search.REST.SearchResult" }, ElapsedTime: 12, PrimaryQueryResult: { RelevantResults: { RowCount: rows.length, Table: { Rows: { results: rows } }, TotalRows: rows.length } } } } }, cors);
+    }
+    const m = /^\/sites\/ops\/_api\/items\/(M-\d+)$/.exec(u.pathname);
+    const r = m && ITEMS.find((x) => x.id === m[1] && x.acl.includes(cn));
+    if (r) return send(res, 200, { d: { __metadata: { type: "SP.Data.DocsItem" }, Title: r.title, Body: `<div>SharePoint body of ${r.title} for ${cn}</div>` } }, cors);
+    return send(res, 404, { error: { message: { value: "File Not Found." } } }, cors);
+  }
+  if (cfg.mode === "webforms") {
+    const form = (rows, err = "") => {
+      const vs = rnd(), ev = rnd();
+      viewstates.set(vs, { cn, ev });
+      return html(res, err ? 500 : 200, `<!doctype html><html><head><title>${err ? "Runtime Error" : "Records Search"}</title></head><body>${err ? `<h1>Server Error in '/' Application.</h1><h2><i>${err}</i></h2>` : ""}
+<form method="post" action="./Search.aspx" id="form1"><input type="hidden" name="__VIEWSTATE" id="__VIEWSTATE" value="${vs}"><input type="hidden" name="__VIEWSTATEGENERATOR" id="__VIEWSTATEGENERATOR" value="BBBC20B8"><input type="hidden" name="__EVENTVALIDATION" id="__EVENTVALIDATION" value="${ev}">
+<input name="ctl00$Main$txtQuery" id="ctl00_Main_txtQuery"><input type="submit" name="ctl00$Main$btnSearch" value="Search">
+<table id="ctl00_Main_gvResults">${rows.map((r) => `<tr class="row"><td><a href="/Record.aspx?id=${r.id}">${r.title}</a></td></tr>`).join("")}</table></form></body></html>`, cors);
+    };
+    if (u.pathname === "/Search.aspx" && req.method === "GET") return form([]);
+    if (u.pathname === "/Search.aspx" && req.method === "POST") {
+      const p = new URLSearchParams(await readBody(req));
+      const st = viewstates.get(p.get("__VIEWSTATE"));
+      if (!st || st.cn !== cn || st.ev !== p.get("__EVENTVALIDATION")) return form([], "Validation of viewstate MAC failed.");
+      viewstates.delete(p.get("__VIEWSTATE"));
+      return form(visible(p.get("ctl00$Main$txtQuery") || ""));
+    }
+    const r = u.pathname === "/Record.aspx" && ITEMS.find((x) => x.id === u.searchParams.get("id") && x.acl.includes(cn));
+    if (r) return html(res, 200, `<!doctype html><html><head><title>${r.title}</title></head><body><div id="content"><h1>${r.title}</h1><p>WebForms record for ${cn}.</p></div></body></html>`, cors);
+    return html(res, 404, "<h1>The resource cannot be found.</h1>", cors);
+  }
+  if (cfg.mode === "xsrf") {
+    if (u.pathname === "/api/me" && req.method === "GET") {
+      const t = rnd(); xsrfTokens.set(t, cn);
+      return send(res, 200, { user: cn }, { "set-cookie": `XSRF-TOKEN=${t}; Path=/; Secure; SameSite=None`, ...cors });
+    }
+    if (u.pathname === "/api/search" && req.method === "POST") {
+      const ck = cookieVal(cookie, "XSRF-TOKEN"), hd = req.headers["x-xsrf-token"];
+      if (!ck || ck !== hd || xsrfTokens.get(hd) !== cn) return send(res, 403, { error: "Invalid CSRF Token 'null' was found on the request parameter '_csrf' or header 'X-XSRF-TOKEN'." }, cors);
+      let q = ""; try { q = JSON.parse(await readBody(req)).query; } catch {}
+      return send(res, 200, { content: visible(q).map((r) => ({ id: r.id, title: r.title })) }, cors);
+    }
+    const m = /^\/api\/items\/(M-\d+)$/.exec(u.pathname);
+    const r = m && ITEMS.find((x) => x.id === m[1] && x.acl.includes(cn));
+    if (r) return send(res, 200, { id: r.id, title: r.title, body: `XSRF-protected app item for ${cn}` }, cors);
+    return send(res, 404, { error: "not found" }, cors);
+  }
+  if (cfg.mode === "mfasession") {
+    if (u.pathname === "/login") {
+      const ret = u.searchParams.get("return") || "/";
+      if (req.method === "POST") {
+        const code = new URLSearchParams(await readBody(req)).get("code");
+        if (code && [-30000, 0, 30000].some((w) => totp(TOTP_SEEDS[cn] || "", Date.now() + w) === code.trim())) {
+          const sid = rnd(); mfaSessions.set(sid, cn);
+          res.writeHead(302, { location: ret.startsWith("/") ? ret : "/", "set-cookie": `MFASESSION=${sid}; Path=/; Secure; HttpOnly; SameSite=None`, ...cors }); return res.end();
+        }
+      }
+      return html(res, 200, `<!doctype html><html><head><title>Verify it's you</title></head><body><form method="post" action="/login?return=${encodeURIComponent(ret)}"><h1>Verify it's you, ${cn}</h1><p>${req.method === "POST" ? "That code didn't work." : "Enter the code from your authenticator app."}</p><input name="code" id="code" autocomplete="one-time-code"><button id="verify">Verify</button></form></body></html>`, cors);
+    }
+    if (mfaSessions.get(cookieVal(cookie, "MFASESSION")) !== cn) { res.writeHead(302, { location: `/login?return=${encodeURIComponent(u.pathname + u.search)}`, ...cors }); return res.end(); }
+    if (u.pathname === "/") return html(res, 200, "<!doctype html><html><head><title>Depot app</title></head><body>Signed in.</body></html>", cors);
+    if (u.pathname === "/api/search") return send(res, 200, { results: visible(u.searchParams.get("q")).map((r) => ({ id: r.id, title: r.title })) }, cors);
+    const m = /^\/api\/items\/(M-\d+)$/.exec(u.pathname);
+    const r = m && ITEMS.find((x) => x.id === m[1] && x.acl.includes(cn));
+    if (r) return send(res, 200, { id: r.id, title: r.title, body: `MFA-gated item for ${cn}` }, cors);
+    return send(res, 404, { error: "not found" }, cors);
   }
   if (cfg.mode === "cm9") {
     // Shape follows the CM9 ServiceAPI: {Results:[{Uri, TrimType, RecordNumber:{Value}, RecordTitle:{Value}}], TotalResults, ...}

@@ -1,0 +1,233 @@
+# Stage 5: every way a person signs in to an app, from a strict OAuth 2.1 server (SIMULATED
+# PingFederate: PAR, DPoP, private_key_jwt, mTLS, step-up) down to Basic auth through a proxy.
+# All credentials here are fake lab values or env var names.
+publicUrl: https://broker.lab.test
+consent: { required: true, store: /data/grants.json }
+apps:
+  # ---- the very best: OAuth 2.1 at Ping -----------------------------------------------------------
+  ping-records:
+    title: Records API (Ping, OAuth 2.1 + DPoP)
+    strategy: oauth
+    baseUrl: https://api.internal.test:9443/records
+    oauth:
+      issuer: https://ping.internal.test:9031
+      clientId: broker-best
+      clientAuth: private_key_jwt
+      privateKeyFile: /certs/broker-jwt.key
+      privateKeyKid: broker-jwt
+      scope: openid email offline_access records.read
+      resource: https://api.internal.test/records
+    search: { path: "/search?q={query}", response: { list: results } }
+    fetch: { path: "/item/{id}", response: { title: title, content: body } }
+
+  ping-stepup:
+    title: Restricted API (Ping, needs a passkey)
+    strategy: oauth
+    baseUrl: https://api.internal.test:9443/stepup
+    oauth:
+      issuer: https://ping.internal.test:9031
+      clientId: broker-best
+      clientAuth: private_key_jwt
+      privateKeyFile: /certs/broker-jwt.key
+      privateKeyKid: broker-jwt
+      scope: openid email offline_access stepup.read
+      resource: https://api.internal.test/stepup
+    search: { path: "/search?q={query}", response: { list: results } }
+    fetch: { path: "/item/{id}" }
+
+  ping-mtls:
+    title: Workload-bound API (Ping, mTLS client + MFA)
+    strategy: oauth
+    baseUrl: https://api.internal.test:9443/mtls
+    tls: { certFile: /certs/broker-client.crt, keyFile: /certs/broker-client.key }
+    oauth:
+      issuer: https://ping.internal.test:9031
+      clientId: broker-mtls
+      clientAuth: tls_client_auth
+      scope: openid email offline_access mtls.read
+      resource: https://api.internal.test/mtls
+      acr: mfa
+    search: { path: "/search?q={query}", response: { list: results } }
+    fetch: { path: "/item/{id}" }
+
+  ping-classic:
+    title: Classic API (no discovery, client secret, 20 s tokens)
+    strategy: oauth
+    baseUrl: https://api.internal.test:9443/classic
+    oauth:
+      authorizationEndpoint: https://ping.internal.test:9031/as/authorization.oauth2
+      tokenEndpoint: https://ping.internal.test:9031/as/token.oauth2
+      revocationEndpoint: https://ping.internal.test:9031/as/revoke_token.oauth2
+      clientId: broker-classic
+      clientAuth: client_secret_basic
+      clientSecretEnv: PING_CLASSIC_SECRET
+      scope: openid email offline_access classic.read
+      resource: https://api.internal.test/classic
+      prompt: select_account
+    search: { path: "/search?q={query}", response: { list: results } }
+    fetch: { path: "/item/{id}" }
+
+  # ---- no prompt at all: token exchange from the LibreChat sign-in --------------------------------
+  ping-obo:
+    title: OBO API (Entra-style on-behalf-of at Ping)
+    strategy: oauth
+    baseUrl: https://api.internal.test:9443/obo
+    oauth:
+      issuer: https://ping.internal.test:9031
+      clientId: broker-best
+      clientAuth: private_key_jwt
+      privateKeyFile: /certs/broker-jwt.key
+      privateKeyKid: broker-jwt
+      scope: obo.read
+      interactive: false
+      exchange: { style: obo, resource: https://api.internal.test/obo, scope: obo.read }
+    search: { path: "/search?q={query}", response: { list: results } }
+    fetch: { path: "/item/{id}" }
+
+  ping-exchange:
+    title: Exchange API (RFC 8693 at Ping)
+    strategy: oauth
+    baseUrl: https://api.internal.test:9443/obo
+    oauth:
+      issuer: https://ping.internal.test:9031
+      clientId: broker-best
+      clientAuth: private_key_jwt
+      privateKeyFile: /certs/broker-jwt.key
+      privateKeyKid: broker-jwt
+      scope: obo.read
+      exchange: { style: rfc8693, resource: https://api.internal.test/obo, fallback: false }
+    search: { path: "/search?q={query}", response: { list: results } }
+    fetch: { path: "/item/{id}" }
+
+  kc-exchange:
+    title: Keycloak-audience API (Keycloak standard token exchange)
+    strategy: oauth
+    baseUrl: https://api.internal.test:9443/kcapi
+    oauth:
+      issuer: https://sso.internal.test:8443/realms/lab
+      clientId: broker-te
+      clientAuth: client_secret_basic
+      clientSecretEnv: KC_TE_SECRET
+      scope: email
+      dpop: never
+      interactive: false
+      exchange: { style: rfc8693, audience: kc-records-api }
+    search: { path: "/search?q={query}", response: { list: results } }
+    fetch: { path: "/search?q={id}" }
+
+  # ---- the very worst: the person's own password ----------------------------------------------------
+  legacy-basic:
+    title: Warehouse (Basic auth)
+    strategy: password
+    baseUrl: https://basic.internal.test
+    search: { path: "/api/search?q={query}", response: { list: results } }
+    fetch: { path: "/api/items/{id}", response: { title: title, content: body } }
+
+  legacy-digest:
+    title: Warehouse (Digest auth)
+    strategy: password
+    baseUrl: https://digest.internal.test
+    search: { path: "/api/search?q={query}", response: { list: results } }
+    fetch: { path: "/api/items/{id}", response: { title: title, content: body } }
+
+  legacy-form:
+    title: Warehouse (Java form login)
+    strategy: password
+    baseUrl: https://formlogin.internal.test
+    session:
+      steps:
+        - { path: /login, extract: { csrf: "css:input[name=_csrf]@value" } }
+        - { path: /j_security_check, method: POST, body: "_csrf={csrf}&j_username={username}&j_password={password}" }
+    search: { path: "/app/api/search?q={query}", response: { list: results } }
+    fetch: { path: "/app/api/items/{id}", response: { title: title, content: body } }
+
+  legacy-handshake:
+    title: Warehouse (API key login)
+    strategy: password
+    baseUrl: https://handshake.internal.test
+    password: { fields: [password], labels: { password: API key } }
+    session:
+      steps:
+        - { path: /api/login, method: POST, contentType: application/json, body: '{"apiKey":"{password}"}', extract: { token: "json:sessionToken" } }
+    search: { path: "/api/search?q={query}", headers: { X-Session-Token: "{token}" }, response: { list: results } }
+    fetch: { path: "/api/items/{id}", headers: { X-Session-Token: "{token}" }, response: { title: title, content: body } }
+
+  legacy-proxied:
+    title: DMZ app (Basic auth, through an authenticating proxy)
+    strategy: password
+    baseUrl: https://proxied.internal.test
+    proxy: { url: "http://proxy.internal.test:3128", usernameEnv: PROXY_USER, passwordEnv: PROXY_PASS }
+    search: { path: "/api/search?q={query}", response: { list: results } }
+    fetch: { path: "/api/items/{id}", response: { title: title, content: body } }
+
+  # ---- through the person's browser: multi-step web apps ------------------------------------------
+  sharepoint:
+    title: Ops site (SharePoint-style, form digest)
+    strategy: pki-relay
+    baseUrl: https://sharepoint.internal.test:8443/sites/ops
+    search:
+      path: /_api/search/postquery
+      method: POST
+      readOnly: true
+      contentType: application/json
+      body: '{"request":{"Querytext":"{query}"}}'
+      headers: { X-RequestDigest: "{digest}" }
+      prelude:
+        - { path: /_api/contextinfo, method: POST, contentType: application/json, body: "{}", extract: { digest: "json:d.GetContextWebInformation.FormDigestValue" } }
+      response:
+        list: d.postquery.PrimaryQueryResult.RelevantResults.Table.Rows.results
+        title: "Cells.results[Key=Title].Value"
+        id: "Cells.results[Key=Path].Value"
+        url: "Cells.results[Key=Path].Value"
+    fetch: { path: "/_api/items/{id}", response: { title: d.Title, content: d.Body, contentFormat: html } }
+
+  webforms:
+    title: Records search (ASP.NET WebForms)
+    strategy: pki-relay
+    baseUrl: https://webforms.internal.test:8443
+    search:
+      path: /Search.aspx
+      method: POST
+      readOnly: true
+      contentType: application/x-www-form-urlencoded
+      body: "__VIEWSTATE={vs}&__EVENTVALIDATION={ev}&ctl00%24Main%24txtQuery={query}&ctl00%24Main%24btnSearch=Search"
+      format: html
+      prelude:
+        - { path: /Search.aspx, format: html, extract: { vs: "css:#__VIEWSTATE@value", ev: "css:#__EVENTVALIDATION@value" } }
+      response: { list: "tr.row", title: a, id: "a@href", url: "a@href" }
+    fetch: { path: "/Record.aspx?id={id}", format: html, response: { content: "#content" } }
+
+  xsrf-app:
+    title: Depot app (XSRF cookie)
+    strategy: pki-relay
+    baseUrl: https://xsrf.internal.test:8443
+    search:
+      path: /api/search
+      method: POST
+      readOnly: true
+      contentType: application/json
+      body: '{"query":"{query}"}'
+      headers: { X-XSRF-TOKEN: "{xsrf}" }
+      prelude:
+        - { path: /api/me, extract: { xsrf: "cookie:XSRF-TOKEN" } }
+      response: { list: content }
+    fetch: { path: "/api/items/{id}", response: { title: title, content: body } }
+
+  mfa-app:
+    title: Depot app (MFA sign-in page)
+    strategy: pki-relay
+    baseUrl: https://mfasession.internal.test:8443
+    loginUrl: https://mfasession.internal.test:8443/login?return=/
+    search: { path: "/api/search?q={query}", response: { list: results } }
+    fetch: { path: "/api/items/{id}", response: { title: title, content: body } }
+
+  spa-app:
+    title: Fleet SPA (token held by the single-page app)
+    strategy: pki-relay
+    baseUrl: https://api.internal.test:9443/spa
+    appToken:
+      openUrl: https://spa.internal.test:8446/
+      apiOrigin: https://api.internal.test:9443
+      storage: { area: sessionStorage, keyPattern: "^msal\\.spa\\.accesstoken", path: secret }
+    search: { path: "/search?q={query}", response: { list: results } }
+    fetch: { path: "/item/{id}" }

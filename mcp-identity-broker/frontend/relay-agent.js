@@ -8,6 +8,7 @@
  *
  * It also:
  *   - shows the connector approval dialog (the only place consent can be given)
+ *   - shows Connect buttons for apps the person signs in to once (OAuth, their own app password)
  *   - hands requests to the broker browser extension when it's installed (no CORS, no mixed-content limits)
  *   - explains failures precisely: mixed content, CORS, sign-in needed, unreachable, too large
  *
@@ -17,9 +18,11 @@
 (function () {
   "use strict";
   if (window.__mcpBrokerAgent) return;
-  const VERSION = "2.0.0";
+  const VERSION = "2.1.0";
   const script = document.currentScript;
   const BROKER_WS = window.__BROKER_WS__ || (script && script.dataset.broker) || "";
+  // Connect links are only ever opened on the broker's own origin.
+  const BROKER_ORIGIN = (() => { try { const u = new URL(BROKER_WS); return `${u.protocol === "wss:" ? "https:" : "http:"}//${u.host}`; } catch (_) { return ""; } })();
   const TEXTUAL = /^(text\/|application\/([\w.+-]*\+)?(json|xml|javascript)|application\/(problem\+json|soap\+xml))/i;
 
   let ws = null;
@@ -54,6 +57,8 @@
       if (msg.type === "fetch") handleFetch(msg.id, msg.request);
       else if (msg.type === "consent-request") showConsent(msg.apps);
       else if (msg.type === "consent-state") { lastConsentState = msg.apps || []; renderPanel(); }
+      else if (msg.type === "connect-request") showConnect(msg.apps || []);
+      else if (msg.type === "connected") { markConnected(String(msg.app || "")); send({ type: "consent-list" }); }
     };
     ws.onclose = (ev) => { ws = null; if (ev.code === 4401) backoff = Math.max(backoff, 5000); retry(); };
     ws.onerror = () => { try { ws && ws.close(); } catch (_) {} };
@@ -201,7 +206,10 @@
       .pill{position:fixed;right:14px;bottom:14px;z-index:2147483645;font:12.5px system-ui,sans-serif;background:#fff;border:1px solid #d5d9e0;border-radius:999px;padding:6px 11px;cursor:pointer;box-shadow:0 2px 10px rgba(0,0,0,.08);color:#1b1f27}
       .st{font-size:12px;border-radius:999px;padding:2px 8px;background:#eef1f5;white-space:nowrap}
       .st.allowed{background:#e3f6e8;color:#14632b}.st.denied{background:#fde8e8;color:#8a1c1c}
-    </style><div class="pill" part="pill" title="Connected systems">Connectors</div><div id="slot"></div>`;
+      .toast{position:fixed;right:14px;bottom:52px;z-index:2147483645;background:#fff;color:#1b1f27;border:1px solid #d5d9e0;border-radius:12px;box-shadow:0 8px 30px rgba(0,0,0,.14);width:min(360px,92vw);padding:14px 14px 10px;font:13.5px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif}
+      .toast h3{font-size:14.5px;margin:0 0 6px}.toast li{align-items:center}.toast .why{color:#6b7280;font-size:12px}
+      .ok{color:#14632b;font-weight:600}
+    </style><div class="pill" part="pill" title="Connected systems">Connectors</div><div id="slot"></div><div id="toast"></div>`;
     root.querySelector(".pill").addEventListener("click", openPanel);
     return root;
   }
@@ -246,6 +254,43 @@
     card.addEventListener("keydown", (e) => { if (e.key === "Escape") slot.innerHTML = ""; });
   }
 
+  // ---- connect cards: sign in to an app once (OAuth), or save your own password for it ------------
+  const connectRows = new Map(); // app name -> li
+  function showConnect(apps) {
+    const safe = apps.filter((a) => typeof a.url === "string" && BROKER_ORIGIN && a.url.startsWith(BROKER_ORIGIN + "/"));
+    if (!safe.length) return;
+    const t = ensureRoot().getElementById("toast");
+    let card = t.querySelector(".toast");
+    if (!card) {
+      card = el("div", "toast");
+      card.setAttribute("role", "status");
+      const close = el("button", "", "Dismiss");
+      close.addEventListener("click", () => { t.innerHTML = ""; connectRows.clear(); });
+      const row = el("div", "row"); row.append(close);
+      card.append(el("h3", "", "Sign in to finish your request"), el("ul"), row);
+      t.append(card);
+    }
+    const list = card.querySelector("ul");
+    for (const a of safe) {
+      const li = connectRows.get(a.name) || el("li");
+      li.innerHTML = "";
+      const info = el("div"); info.style.flex = "1";
+      info.append(el("div", "t", a.title || a.name), el("div", "why", a.kind === "step_up_required" ? `Needs a stronger sign-in${a.acr ? ` (${a.acr})` : ""}` : "Not connected yet"));
+      const btn = el("button", "primary", a.kind === "step_up_required" ? "Verify" : "Connect");
+      btn.dataset.app = a.name;
+      // Opened from the click itself, so pop-up blockers allow it.
+      btn.addEventListener("click", () => { window.open(a.url, "_blank", "popup,width=520,height=720"); });
+      li.append(info, btn);
+      if (!connectRows.has(a.name)) { connectRows.set(a.name, li); list.append(li); }
+    }
+  }
+  function markConnected(name) {
+    const li = connectRows.get(name);
+    if (!li) return;
+    const b = li.querySelector("button");
+    if (b) b.replaceWith(el("span", "ok", "Connected"));
+  }
+
   let panelOpen = false;
   function openPanel() { panelOpen = true; send({ type: "consent-list" }); renderPanel(); }
   function renderPanel() {
@@ -261,6 +306,7 @@
       const info = el("div");
       info.style.flex = "1";
       info.append(el("div", "t", a.title), el("div", "u", a.baseUrl));
+      if (a.connection) info.append(el("div", "a", `Sign-in: ${a.connection}`));
       const st = el("span", `st ${a.status}`, a.status === "allowed" ? "Allowed" : a.status === "denied" ? "Declined" : "Not set");
       const btn = el("button", a.status === "allowed" ? "" : "primary", a.status === "allowed" ? "Revoke" : "Allow");
       btn.addEventListener("click", () => send(a.status === "allowed" ? { type: "consent-revoke", app: a.name } : { type: "consent", app: a.name, decision: "allow", days: 30 }));

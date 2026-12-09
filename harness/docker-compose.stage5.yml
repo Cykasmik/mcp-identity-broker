@@ -1,0 +1,45 @@
+# Stage 5: every sign-in method. Layer on the stage 4 stack:
+#   COMPOSE_FILE=docker-compose.yml:docker-compose.stage4.yml:docker-compose.stage5.yml
+services:
+  broker:
+    environment:
+      APPS_CONFIG: /config/apps.stage5.yaml
+      BROKER_PUBLIC_URL: https://broker.lab.test
+      BROKER_VAULT_KEY: stage5-vault-key-NOT-SECRET
+      VAULT_STORE: /out/vault.json
+      PING_CLASSIC_SECRET: sim-classic-secret-NOT-REAL
+      KC_TE_SECRET: broker-te-secret-NOT-REAL
+      PROXY_USER: broker-svc
+      PROXY_PASS: proxy-pw-NOT-SECRET
+    volumes:
+      - ./apps.stage5.yaml:/config/apps.stage5.yaml:ro
+      - ./certs/broker-jwt.key:/certs/broker-jwt.key:ro
+      - ./certs/broker-client.crt:/certs/broker-client.crt:ro
+      - ./certs/broker-client.key:/certs/broker-client.key:ro
+  ping:
+    build: { context: ./sim-ping }
+    environment: { NODE_EXTRA_CA_CERTS: /certs/ca.crt }
+    volumes: ["./certs:/certs:ro"]
+    networks: { lab: { aliases: [ping.internal.test, api.internal.test, spa.internal.test] } }
+  legacy:
+    build: { context: ./sim-legacy }
+    environment: { ROLE: apps }
+    volumes: ["./certs:/certs:ro"]
+    networks: { lab: { aliases: [basic.internal.test, digest.internal.test, formlogin.internal.test, handshake.internal.test] } }
+  # Only reachable from the DMZ network: the broker gets there through the proxy.
+  proxied:
+    build: { context: ./sim-legacy }
+    environment: { ROLE: proxied }
+    volumes: ["./certs:/certs:ro"]
+    networks: { dmz: { aliases: [proxied.internal.test] } }
+  proxy:
+    build: { context: ./sim-legacy }
+    environment: { ROLE: proxy }
+    volumes: ["./certs:/certs:ro"]
+    networks: { lab: { aliases: [proxy.internal.test] }, dmz: {} }
+  pkiapps:
+    networks: { lab: { aliases: [records.internal.test, claims.internal.test, nocors.internal.test, strict.internal.test, cm9.internal.test, saml.internal.test, oidc.internal.test, kerb.internal.test, session.internal.test, html.internal.test, pkiapps.internal.test,
+      xml.internal.test, pdf.internal.test, paged.internal.test, ratelimit.internal.test, slow.internal.test, large.internal.test, ie.internal.test, signalr.internal.test, smlogin.internal.test, multi.internal.test, portal.internal.test, renego.internal.test, optcert.internal.test, plain.internal.test,
+      sharepoint.internal.test, webforms.internal.test, xsrf.internal.test, mfasession.internal.test] } }
+networks:
+  dmz: { internal: true }

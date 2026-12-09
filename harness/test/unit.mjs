@@ -4,6 +4,13 @@ import { decode, classifyPage, ssoGateway } from "/app/dist/formats.js";
 import { mapHits, mapItem, guessMapping } from "/app/dist/map.js";
 import { fillUrl, fillBody, fillRaw, cqlEscape, withParam } from "/app/dist/templates.js";
 import { httpError } from "/app/dist/errors.js";
+import { extract } from "/app/dist/steps.js";
+import { Vault } from "/app/dist/vault.js";
+import { CookieJar } from "/app/dist/httpx.js";
+import { PasswordManager } from "/app/dist/password.js";
+import { challenge } from "/app/dist/oauth.js";
+import { createHash } from "node:crypto";
+import { readFileSync, mkdtempSync, writeFileSync } from "node:fs";
 
 let pass = 0, fail = 0;
 const t = async (name, fn) => {
@@ -119,6 +126,48 @@ await t("SignalR shell page -> unsupported", async () => {
 await t("401 Negotiate -> windows_login", () => eq(httpError("k", "K", 401, { "www-authenticate": "Negotiate" }, "").kind, "windows_login"));
 await t("403.7 -> cert_renegotiation", () => eq(httpError("k", "K", 403, {}, "HTTP Error 403.7 - Forbidden: client certificate required").kind, "cert_renegotiation"));
 await t("429 keeps Retry-After", () => eq(httpError("k", "K", 429, { "retry-after": "2" }, "").detail?.retryAfter, "2"));
+
+// ---- stage 5: sign-in plumbing ------------------------------------------------------------------
+await t("key/value selector: SharePoint Cells[Key=Title].Value", () =>
+  eq(mapHits({ kind: "json", data: { rows: [{ Cells: { results: [{ Key: "Title", Value: "T1" }, { Key: "Path", Value: "/p/1" }] } }] } },
+    { list: "rows", title: "Cells.results[Key=Title].Value", id: "Cells.results[Key=Path].Value" }, "https://s")[0], { id: "/p/1", title: "T1", url: undefined, snippet: undefined }));
+await t("form bodies are form-encoded once", () => eq(fillBody("a={x}&b=1", { x: "R&D plan=1" }, "application/x-www-form-urlencoded"), "a=R%26D%20plan%3D1&b=1"));
+await t("extract: css attribute, json path, regex", async () => {
+  const h = await decode(txt('<html><body><input type="hidden" id="__VIEWSTATE" value="vs1"><input name="_csrf" value="c1"></body></html>', "text/html"), "auto");
+  eq([extract(h, "css:#__VIEWSTATE@value"), extract(h, "css:input[name=_csrf]@value"), extract(h, 'regex:name="_csrf" value="(\\w+)"')], ["vs1", "c1", "c1"]);
+  eq(extract({ kind: "json", data: { d: { GetContextWebInformation: { FormDigestValue: "0xAB" } } } }, "json:d.GetContextWebInformation.FormDigestValue"), "0xAB");
+});
+await t("vault: sealed at rest, bound to person and app, unreadable with another key", () => {
+  const f = `${mkdtempSync("/tmp/v")}/vault.json`;
+  const v = new Vault(f, "k1");
+  v.set("alice@lab.test", "password:x", { password: "pw-PLAINTEXT" });
+  const raw = readFileSync(f, "utf8");
+  ok(!raw.includes("PLAINTEXT"), "plaintext on disk");
+  eq(new Vault(f, "k1").get("alice@lab.test", "password:x"), { password: "pw-PLAINTEXT" });
+  eq(new Vault(f, "k2").get("alice@lab.test", "password:x"), undefined);
+  const moved = JSON.parse(raw); moved["bob@lab.test"] = moved["alice@lab.test"]; writeFileSync(f, JSON.stringify(moved));
+  eq(new Vault(f, "k1").get("bob@lab.test", "password:x"), undefined);
+});
+await t("cookie jar: keeps, replaces, deletes on Max-Age=0, per origin", () => {
+  const j = new CookieJar();
+  j.store("https://a.test/x", ["S=1; Path=/; HttpOnly", "T=2"]);
+  j.store("https://a.test/y", ["S=3", "T=; Max-Age=0"]);
+  eq(j.header("https://a.test/z"), "S=3");
+  eq(j.header("https://b.test/"), undefined);
+});
+await t("Digest response matches RFC 7616 (MD5, qop=auth)", () => {
+  const app = { name: "d", baseUrl: "https://d", password: { scheme: "digest", fields: ["username", "password"] } };
+  const vault = { get: () => ({ username: "Mufasa", password: "Circle Of Life" }), has: () => true };
+  const pm = new PasswordManager({ d: app }, vault, { issue: () => "x" }, () => {});
+  pm.learn("u", app, 'Digest realm="testrealm@host.com", qop="auth", nonce="dcd98b7102dd2f0e8b11d0f600bfb0c093", opaque="5ccc069c403ebaf9f0171e9517f40e41"', false);
+  const h = pm.authorize("u", app, "GET", "https://d/dir/index.html");
+  const p = Object.fromEntries([...h.matchAll(/(\w+)=(?:"([^"]*)"|([^,\s]*))/g)].map((m) => [m[1], m[2] ?? m[3]]));
+  const md5 = (x) => createHash("md5").update(x).digest("hex");
+  const want = md5(`${md5("Mufasa:testrealm@host.com:Circle Of Life")}:${p.nonce}:${p.nc}:${p.cnonce}:auth:${md5("GET:/dir/index.html")}`);
+  eq([p.response, p.nc, p.uri], [want, "00000001", "/dir/index.html"]);
+});
+await t("step-up challenge parsed (RFC 9470)", () =>
+  eq(challenge('Bearer error="insufficient_user_authentication", error_description="x", acr_values="phr"'), { error: "insufficient_user_authentication", acr: "phr", maxAge: undefined }));
 
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

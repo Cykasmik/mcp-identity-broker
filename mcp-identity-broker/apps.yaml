@@ -68,6 +68,48 @@ apps:
     search: { path: "/search?q={query}", format: html, response: { list: tr.hit, id: "a@href", title: a, snippet: .sum } }
     fetch: { path: "/doc/{id}", format: html }
 
+  # An API behind a modern OAuth 2.1 server: PAR, DPoP and private_key_jwt are used because the
+  # server advertises them. The person signs in once (Connect button); after that it's silent.
+  case-api:
+    title: Case management API
+    strategy: oauth
+    baseUrl: https://cases-api.internal.example.com
+    oauth:
+      issuer: https://idp.internal.example.com
+      clientId: mcp-broker
+      clientAuth: private_key_jwt
+      privateKeyFile: /run/secrets/broker-oauth.key
+      scope: openid email offline_access cases.read
+      resource: https://cases-api.internal.example.com
+    search: { path: "/v2/cases?q={query}", response: { list: items, id: caseId, title: summary } }
+    fetch: { path: "/v2/cases/{id}", response: { title: summary, content: details } }
+
+  # No prompt at all: the person's LibreChat sign-in is exchanged for a token to this API.
+  hr-api:
+    title: HR directory
+    strategy: oauth
+    baseUrl: https://hr-api.internal.example.com
+    oauth:
+      issuer: https://login.internal.example.com/realms/main
+      clientId: mcp-broker-exchange
+      clientSecretEnv: HR_EXCHANGE_SECRET
+      scope: email
+      interactive: false
+      exchange: { style: rfc8693, audience: hr-api }
+    search: { path: "/people?name={query}", response: { list: people, id: id, title: displayName } }
+    fetch: { path: "/people/{id}" }
+
+  # The oldest kind: each person's own username and password for the app (entered once on a
+  # broker page, sealed in the vault). Basic or Digest is picked from the app's 401.
+  stores-ledger:
+    title: Stores ledger
+    strategy: password
+    baseUrl: https://ledger.internal.example.com
+    search: { path: "/cgi-bin/find?term={query}", format: html, response: { list: tr.row, id: "a@href", title: a } }
+    fetch: { path: "/cgi-bin/item?id={id}", format: html }
+
+publicUrl: https://broker.internal.example.com   # OAuth callback and connect pages
+
 relay:
   timeoutMs: 20000          # how long the broker waits for the person's browser
 

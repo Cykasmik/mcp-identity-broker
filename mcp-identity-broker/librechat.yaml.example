@@ -23,7 +23,7 @@ mcpServers:
         description: "Create one in Confluence under your profile > Personal Access Tokens, then paste it here. It is used only to read as you."
         sensitive: true
     serverInstructions: true
-    timeout: 30000
+    timeout: 120000   # room for a person to finish an MFA prompt the broker extension shows them
 
 # The relay agent must also be loaded on the LibreChat page (see README "Putting the relay
 # agent in LibreChat"): <script src="https://broker.internal.example.com/agent/relay-agent.js"

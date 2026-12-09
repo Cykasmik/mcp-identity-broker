@@ -23,7 +23,13 @@ export interface RelayRequest {
   loginUrl?: string;
   maxBytes: number;
   timeoutMs: number;
+  interactive?: boolean;     // extension: if silent renewal fails, show the sign-in tab and wait for the person
+  readCookies?: string[];    // extension: return these cookies (XSRF tokens) with the response
+  appToken?: { openUrl: string; apiOrigin: string; storage?: { area: string; keyPattern: string; path: string } };
 }
+
+/** How long the person gets to finish an interactive sign-in the extension shows them. */
+export const INTERACTIVE_MS = 45_000; // then the tab stays open and the call reports interaction_required
 
 export interface RelayResponse {
   status: number;
@@ -36,11 +42,13 @@ export interface RelayResponse {
   via: "page" | "extension";
   auditHeaderDropped?: boolean;
   sessionRefreshed?: boolean;
+  interacted?: boolean;
+  cookies?: Record<string, string>;
 }
 
 export type RelayErrorKind =
   | "offline" | "timeout" | "cors" | "unreachable" | "mixed_content" | "login_required"
-  | "extension_missing" | "too_large" | "blocked_host" | "network";
+  | "extension_missing" | "too_large" | "blocked_host" | "network" | "interaction_required";
 
 export class RelayError extends Error {
   constructor(message: string, readonly kind: RelayErrorKind, readonly detail?: Record<string, unknown>) {
@@ -112,7 +120,8 @@ export class RelayHub {
           status: Number(msg.status) || 0, headers: lower(msg.headers), text: msg.text, base64: msg.base64,
           bytes: Number(msg.bytes) || 0, finalUrl: msg.finalUrl, truncated: !!msg.truncated,
           via: msg.via === "extension" ? "extension" : "page", auditHeaderDropped: !!msg.auditHeaderDropped,
-          sessionRefreshed: !!msg.sessionRefreshed,
+          sessionRefreshed: !!msg.sessionRefreshed, interacted: !!msg.interacted,
+          cookies: msg.cookies && typeof msg.cookies === "object" ? Object.fromEntries(Object.entries(msg.cookies).map(([k, v]) => [k, String(v)])) : undefined,
         });
         return;
       }
@@ -138,6 +147,13 @@ export class RelayHub {
   isOnline(user: string): boolean { return this.live(user).length > 0; }
   hasExtension(user: string): boolean { return this.live(user).some((p) => p.extension); }
 
+  /** Push a notice (connect link, connection state) to the person's open tab(s). */
+  notify(user: string, msg: Record<string, unknown>): boolean {
+    const peers = this.live(user);
+    for (const p of peers) p.ws.send(JSON.stringify(msg));
+    return peers.length > 0;
+  }
+
   /** Ask the person's open tab(s) to show the consent dialog. Returns false if no tab is open. */
   requestConsent(user: string, apps: ConsentApp[]): boolean {
     const peers = this.live(user);
@@ -162,7 +178,7 @@ export class RelayHub {
       const timer = setTimeout(() => {
         this.pending.delete(id);
         reject(new RelayError("Your browser didn't answer in time (the app may be slow, or a certificate/PIN prompt is waiting).", "timeout"));
-      }, Math.max(request.timeoutMs + 5000, this.timeoutMs));
+      }, Math.max(request.timeoutMs + 5000, this.timeoutMs) + (request.interactive || request.appToken ? INTERACTIVE_MS + 20_000 : 0));
       this.pending.set(id, { resolve, reject, timer, user });
     });
     peer.ws.send(JSON.stringify({ type: "fetch", id, request }));

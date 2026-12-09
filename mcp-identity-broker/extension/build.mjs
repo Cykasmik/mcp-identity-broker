@@ -23,9 +23,14 @@ for (const a of relayApps) {
   const prefix = new URL(a.baseUrl).pathname.replace(/\/$/, "");
   const e = byOrigin.get(origin) ?? { origin, post: [] };
   for (const ep of [a.search, a.fetch]) if (ep?.method === "POST" && ep.readOnly) e.post.push(prefix + ep.path.split(/[?{]/)[0]);
+  // Sign-in and per-request steps may POST (login forms, form digests, viewstate postbacks).
+  for (const st of [...(a.session?.steps ?? []), ...(a.search?.prelude ?? []), ...(a.fetch?.prelude ?? [])])
+    if (st.method === "POST") e.post.push(prefix + st.path.split(/[?{]/)[0]);
+  if (a.appToken) e.appToken = a.appToken;
   byOrigin.set(origin, e);
 }
 const apps = [...byOrigin.values()];
+const extraOrigins = [...new Set(apps.filter((a) => a.appToken).flatMap((a) => [new URL(a.appToken.openUrl).origin, new URL(a.appToken.apiOrigin).origin]))];
 
 rmSync(out, { recursive: true, force: true });
 mkdirSync(out, { recursive: true });
@@ -38,7 +43,11 @@ writeFileSync(join(out, "manifest.json"), JSON.stringify({
   description: "Lets the assistant in LibreChat read your work systems as you, through your browser.",
   background: { service_worker: "background.js" },
   content_scripts: [{ matches: librechat.map((o) => `${o}/*`), js: ["content.js"], run_at: "document_start" }],
-  host_permissions: apps.map((a) => `${a.origin}/*`),
+  // Per host, without the port: Chrome checks cookie access against the cookie's port-less URL, so a
+  // ":8443" pattern would never match. The service worker still serves only the exact origins listed.
+  host_permissions: [...new Set([...apps.map((a) => a.origin), ...extraOrigins].map((o) => { const u = new URL(o); return `${u.protocol}//${u.hostname}/*`; }))],
+  // cookies: echo XSRF tokens; webRequest + scripting: see the token a single-page app sends its API.
+  permissions: ["cookies", ...(extraOrigins.length ? ["webRequest", "scripting"] : [])],
   minimum_chrome_version: "116",
 }, null, 2));
 console.log(`extension written to ${out}: ${apps.length} app origin(s), LibreChat ${librechat.join(", ")}`);

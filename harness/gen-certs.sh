@@ -17,7 +17,7 @@ mk() { # name subject extensions
 }
 
 # Simulated cert-gated apps (one TLS server, behaviour chosen by Host)
-APPS="records claims nocors strict cm9 saml oidc kerb session html xml pdf paged ratelimit slow large ie signalr smlogin multi portal renego optcert spnego plain"
+APPS="records claims nocors strict cm9 saml oidc kerb session html xml pdf paged ratelimit slow large ie signalr smlogin multi portal renego optcert spnego plain sharepoint webforms xsrf mfasession ping api spa basic digest formlogin handshake proxied"
 SAN=$(for a in $APPS; do printf 'DNS:%s.internal.test,' "$a"; done); SAN=${SAN%,}
 mk server "/CN=pki-apps.internal.test" "subjectAltName=$SAN\nextendedKeyUsage=serverAuth"
 # Keycloak (OIDC provider with X.509 login) and the nginx edge for LibreChat + broker
@@ -29,6 +29,12 @@ for u in alice bob; do
   mk "$u" "/O=SIMULATED Org/OU=Staff/CN=$u" "extendedKeyUsage=clientAuth\nkeyUsage=digitalSignature"
   openssl pkcs12 -export -inkey "$u.key" -in "$u.crt" -certfile ca.crt -name "$u (sim Entrust)" -out "$u.p12" -passout pass:test
 done
+
+# The broker's own workload identity: mTLS client auth to the OAuth server (certificate-bound
+# tokens), and a separate key it signs private_key_jwt client assertions with.
+mk broker-client "/O=SIMULATED Org/OU=Services/CN=broker.internal.test" "extendedKeyUsage=clientAuth\nkeyUsage=digitalSignature"
+openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out broker-jwt.key 2>/dev/null
+openssl pkey -in broker-jwt.key -pubout -out broker-jwt.pub 2>/dev/null
 
 # A second certificate for alice (a different role), for apps that want one specific cert
 mk alice-ops "/O=SIMULATED Org/OU=Ops/CN=alice" "extendedKeyUsage=clientAuth\nkeyUsage=digitalSignature"

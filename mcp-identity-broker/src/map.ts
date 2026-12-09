@@ -13,14 +13,20 @@ const clean = (s: unknown, strip = true) => {
   return (strip ? t.replace(HL, "") : t).replace(/\s+/g, " ").trim() || undefined;
 };
 
-/** Read "a.b.c" (with "x|y" alternatives, numeric indexes, and "#text" for XML) from an object. */
+/**
+ * Read "a.b.c" from an object: "x|y" alternatives, numeric indexes, "#text" for XML, and
+ * "list[Key=Title]" to pick from key/value arrays (SharePoint search Cells, SOAP property bags).
+ */
 export function get(obj: unknown, path: string | undefined): unknown {
   if (!path) return undefined;
   for (const alt of path.split("|")) {
     let cur: any = obj;
-    for (const part of alt.trim().split(".")) {
+    for (const raw of alt.trim().split(".")) {
       if (cur === undefined || cur === null) break;
-      cur = Array.isArray(cur) && !/^\d+$/.test(part) ? cur[0]?.[part] : cur[part];
+      const sel = /^(.*?)\[([\w@#-]+)=([^\]]*)\]$/.exec(raw);
+      const part = sel ? sel[1] : raw;
+      if (part) cur = Array.isArray(cur) && !/^\d+$/.test(part) ? cur[0]?.[part] : cur[part];
+      if (sel) cur = Array.isArray(cur) ? cur.find((x: any) => String(x?.[sel[2]]) === sel[3]) : String(cur?.[sel[2]]) === sel[3] ? cur : undefined;
     }
     if (cur !== undefined && cur !== null && cur !== "") {
       if (typeof cur === "object" && !Array.isArray(cur) && "#text" in cur) return cur["#text"];

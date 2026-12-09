@@ -1,5 +1,6 @@
 import type { AppConfig } from "./config.js";
 import { BrokerError } from "./errors.js";
+import { type CookieJar, request } from "./httpx.js";
 import type { RawBody } from "./formats.js";
 import { type RelayHub, RelayError } from "./relay/hub.js";
 
@@ -13,6 +14,7 @@ export interface OutRequest {
   method: "GET" | "POST";
   headers: Record<string, string>;
   body?: string;
+  readCookies?: string[];   // browser relay (extension): also return these cookies' values
 }
 
 export interface InResponse extends RawBody {
@@ -21,30 +23,33 @@ export interface InResponse extends RawBody {
   finalUrl: string;
   via: "direct" | "page" | "extension";
   notes: string[];
+  cookies?: Record<string, string>;
 }
 
 const TEXTUAL = /^(text\/|application\/([\w.+-]*\+)?(json|xml|javascript|x-www-form-urlencoded)|application\/(problem\+json|soap\+xml|atom\+xml|rss\+xml))/i;
 export const isTextual = (ct: string) => !ct || TEXTUAL.test(ct);
 
-export async function send(hub: RelayHub, user: string, app: AppConfig, req: OutRequest, auditHeader?: string): Promise<InResponse> {
-  return app.strategy === "pki-relay" ? viaBrowser(hub, user, app, req, auditHeader) : direct(app, req);
+export async function send(hub: RelayHub, user: string, app: AppConfig, req: OutRequest, auditHeader?: string, jar?: CookieJar): Promise<InResponse> {
+  return app.strategy === "pki-relay" ? viaBrowser(hub, user, app, req, auditHeader) : direct(app, req, jar);
 }
 
 // ---- direct ---------------------------------------------------------------------------------
-async function direct(app: AppConfig, req: OutRequest): Promise<InResponse> {
+export async function direct(app: AppConfig, req: OutRequest, jar?: CookieJar): Promise<InResponse> {
   const title = app.title ?? app.name;
-  let res: Response;
+  let res: Response, finalUrl: string;
   try {
-    res = await fetch(req.url, {
-      method: req.method,
-      headers: req.headers,
-      body: req.body,
-      redirect: "follow",
-      signal: AbortSignal.timeout(app.timeoutMs),
-    });
+    ({ res, finalUrl } = await request(app, req.url, { method: req.method, headers: req.headers, body: req.body, signal: AbortSignal.timeout(app.timeoutMs) }, jar));
   } catch (e) {
     throw networkError(e, title, app.name, app.timeoutMs);
   }
+  const out = await readResponse(app, res, finalUrl);
+  if (req.readCookies && jar) out.cookies = Object.fromEntries(req.readCookies.map((n) => [n, jar.get(finalUrl, n) ?? ""]));
+  return out;
+}
+
+/** Read a response with a hard size cap (some apps lie about, or omit, Content-Length). */
+export async function readResponse(app: AppConfig, res: Response, finalUrl: string): Promise<InResponse> {
+  const title = app.title ?? app.name;
   const headers: Record<string, string> = {};
   res.headers.forEach((v, k) => (headers[k] = v));
   const contentType = headers["content-type"] ?? "";
@@ -75,17 +80,19 @@ async function direct(app: AppConfig, req: OutRequest): Promise<InResponse> {
   const buf = Buffer.concat(chunks);
   const textual = isTextual(contentType);
   return {
-    status: res.status, headers, contentType, bytes, finalUrl: res.url || req.url, via: "direct", notes: [],
+    status: res.status, headers, contentType, bytes, finalUrl, via: "direct", notes: [],
     ...(textual ? { text: buf.toString("utf8") } : { base64: buf.toString("base64") }),
   };
 }
 
-function networkError(e: unknown, title: string, app: string, timeoutMs: number): BrokerError {
+export function networkError(e: unknown, title: string, app: string, timeoutMs: number): BrokerError {
   const err = e as { name?: string; message?: string; cause?: { code?: string; message?: string } };
   if (err?.name === "TimeoutError" || err?.name === "AbortError")
     return new BrokerError("timeout", `${title} didn't answer within ${Math.round(timeoutMs / 1000)}s.`, app);
   const code = err?.cause?.code ?? "";
   const why = err?.cause?.message ?? err?.message ?? String(e);
+  if (/407|proxy auth/i.test(code + why))
+    return new BrokerError("unreachable", `The proxy in front of ${title} refused the broker's proxy credentials (407).`, app);
   if (/CERT|SSL|TLS|SELF_SIGNED|UNABLE_TO_VERIFY/i.test(code + why))
     return new BrokerError("unreachable", `Couldn't set up a secure connection to ${title} (${code || why}). The broker may not trust the app's certificate authority (NODE_EXTRA_CA_CERTS).`, app);
   return new BrokerError("unreachable", `Couldn't reach ${title} (${code || why}).`, app);
@@ -99,17 +106,19 @@ async function viaBrowser(hub: RelayHub, user: string, app: AppConfig, req: OutR
   const title = app.title ?? app.name;
   try {
     const r = await hub.dispatch(user, {
-      url: req.url, method: req.method, headers: req.headers, body: req.body, via: app.relay,
+      url: req.url, method: req.method, headers: req.headers, body: req.body, via: app.appToken || req.readCookies ? "extension" : app.relay,
       auditHeader, sessionRefresh: app.sessionRefresh, loginUrl: app.loginUrl ?? app.baseUrl,
-      maxBytes: app.maxBytes, timeoutMs: app.timeoutMs,
+      maxBytes: app.maxBytes, timeoutMs: app.timeoutMs, interactive: app.interactive, readCookies: req.readCookies,
+      appToken: app.appToken,
     });
     if (r.truncated) throw tooLarge(title, app, r.bytes);
     const notes: string[] = [];
     if (r.auditHeaderDropped) notes.push(`${title} rejected the audit header, so the request was sent without it.`);
     if (r.sessionRefreshed) notes.push(`${title}'s sign-in had expired and was renewed in the background.`);
+    if (r.interacted) notes.push(`${title} needed you to finish signing in, in the tab the extension opened.`);
     return {
       status: r.status, headers: r.headers, contentType: r.headers["content-type"] ?? "", text: r.text, base64: r.base64,
-      bytes: r.bytes, finalUrl: r.finalUrl || req.url, via: r.via, notes,
+      bytes: r.bytes, finalUrl: r.finalUrl || req.url, via: r.via, notes, cookies: r.cookies,
     };
   } catch (e) {
     if (e instanceof BrokerError) throw e;
@@ -125,6 +134,8 @@ function relayToBroker(e: RelayError, title: string, app: AppConfig): BrokerErro
     case "extension_missing":
     case "timeout":
       return new BrokerError(e.kind, e.message, app.name);
+    case "interaction_required":
+      return new BrokerError("interaction_required", `${title} needs you to finish signing in (a code, passkey or account choice). The extension showed you its sign-in tab; finish there, then ask again.`, app.name, { loginUrl: app.loginUrl ?? origin });
     case "cors":
       return new BrokerError("cors", `${title} is reachable from your browser but doesn't let the LibreChat page read it (CORS). Either its owner allows the LibreChat origin with credentials, or install the broker browser extension.`, app.name);
     case "mixed_content":

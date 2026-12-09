@@ -33,6 +33,25 @@ const Paging = z
   })
   .strict();
 
+/**
+ * One step of a multi-step exchange: a login form, an API-key handshake, a SharePoint form digest,
+ * an ASP.NET viewstate, an XSRF cookie. `extract` pulls values out of the answer into variables
+ * the next steps and the real request can use as {name}:
+ *   json:a.b   xml:a.b   css:selector  css:selector@attr   regex:pattern (group 1)   header:name   cookie:name
+ * Steps may POST (logins do); they are part of signing in, never part of reading data.
+ */
+const Step = z
+  .object({
+    path: z.string(),
+    method: z.enum(["GET", "POST"]).default("GET"),
+    body: z.string().optional(),
+    contentType: z.string().optional(),
+    headers: z.record(z.string()).optional(),
+    format: z.enum(["auto", "json", "xml", "html", "text"]).default("auto"),
+    extract: z.record(z.string()).optional(),
+  })
+  .strict();
+
 const Endpoint = z
   .object({
     path: z.string(),                    // may contain {query} {id} {cql} {page}
@@ -47,6 +66,7 @@ const Endpoint = z
     limit: z.number().int().min(1).max(100).optional(),
     response: Mapping.optional(),
     paging: Paging.optional(),
+    prelude: z.array(Step).max(5).optional(), // run before every call (per-request digests, viewstate, XSRF)
   })
   .strict()
   .refine((e) => e.method === "GET" || e.readOnly === true, {
@@ -61,10 +81,91 @@ const Token = z
   })
   .strict();
 
+// ---- OAuth 2.x / OIDC: from a strict OAuth 2.1 server (PAR, DPoP, private_key_jwt, mTLS) down to
+// a bare client_secret code flow with no discovery. Everything the server advertises is used;
+// everything it doesn't is skipped, so one block works across that whole range.
+const OAuth = z
+  .object({
+    issuer: z.string().url().optional(),         // discovery; or give the endpoints below
+    authorizationEndpoint: z.string().url().optional(),
+    tokenEndpoint: z.string().url().optional(),
+    revocationEndpoint: z.string().url().optional(),
+    clientId: z.string(),
+    clientAuth: z.enum(["none", "client_secret_basic", "client_secret_post", "private_key_jwt", "tls_client_auth"]).default("client_secret_basic"),
+    clientSecretEnv: z.string().optional(),      // env var holding the client secret (never in the file)
+    privateKeyFile: z.string().optional(),       // PEM (PKCS#8) for private_key_jwt
+    privateKeyKid: z.string().optional(),
+    scope: z.string().default("openid offline_access"),
+    resource: z.string().optional(),             // RFC 8707 resource indicator
+    audience: z.string().optional(),             // non-standard "audience" parameter some servers want
+    acr: z.string().optional(),                  // acr_values to ask for up front
+    prompt: z.string().optional(),               // e.g. select_account
+    extraParams: z.record(z.string()).optional(),
+    par: z.enum(["auto", "always", "never"]).default("auto"),
+    dpop: z.enum(["auto", "always", "never"]).default("auto"),
+    // The account that signs in must be the person (email claim of the ID token). Stops someone
+    // connecting their own account into another person's broker identity, or the reverse.
+    matchIdentity: z.boolean().default(true),
+    // Token exchange: get a token for this app from the person's LibreChat sign-in, no prompt at all.
+    exchange: z
+      .object({
+        style: z.enum(["rfc8693", "obo"]).default("rfc8693"), // obo = Entra-style jwt-bearer on_behalf_of
+        resource: z.string().optional(),
+        audience: z.string().optional(),
+        scope: z.string().optional(),
+        fallback: z.boolean().default(true),     // if exchange is refused, fall back to the person connecting
+      })
+      .strict()
+      .optional(),
+    interactive: z.boolean().default(true),      // false: exchange only, never send the person to sign in
+  })
+  .strict();
+
+// ---- per-person passwords for apps that only know usernames and passwords ----------------------
+const Password = z
+  .object({
+    scheme: z.enum(["auto", "basic", "digest", "steps"]).default("auto"), // auto: whatever the 401 asks for
+    fields: z.array(z.enum(["username", "password"])).default(["username", "password"]),
+    labels: z.record(z.string()).optional(),     // e.g. { password: "API key" }
+  })
+  .strict();
+
+const Session = z
+  .object({
+    steps: z.array(Step).min(1).max(6),          // sign-in steps; their cookies and extracted values are reused
+    ttlSec: z.number().int().min(10).max(86400).default(900),
+    renewOn: z.array(z.number().int()).default([401, 419, 440]), // statuses meaning "session gone" (plus login pages)
+  })
+  .strict();
+
+const Proxy = z
+  .object({
+    url: z.string().url(),                       // http://proxy:3128
+    usernameEnv: z.string().optional(),
+    passwordEnv: z.string().optional(),
+  })
+  .strict();
+
+const ClientTls = z
+  .object({ certFile: z.string(), keyFile: z.string() })
+  .strict();
+
+// ---- browser relay: use the token a single-page app keeps for itself ----------------------------
+const AppToken = z
+  .object({
+    openUrl: z.string().url(),                   // the SPA; opened in a background tab to let it sign in
+    apiOrigin: z.string().url(),                 // its API: the extension sees the token the SPA sends there
+    storage: z
+      .object({ area: z.enum(["sessionStorage", "localStorage"]), keyPattern: z.string(), path: z.string().default("secret") })
+      .strict()
+      .optional(),                               // fallback: read it from web storage (MSAL.js style)
+  })
+  .strict();
+
 const App = z
   .object({
     title: z.string().optional(),        // human name shown in the consent dialog
-    strategy: z.enum(["user-token", "confluence-pat", "pki-relay", "browser"]),
+    strategy: z.enum(["user-token", "confluence-pat", "pki-relay", "browser", "oauth", "password"]),
     baseUrl: z.string().url(),
     // user-token: where the user's own token comes from and how to send it
     token: Token.optional(),
@@ -74,6 +175,13 @@ const App = z
     auditHeader: z.boolean().default(true), // send X-Acting-Via; dropped automatically if it trips CORS
     sessionRefresh: z.boolean().default(true), // extension: silently re-run SSO in a background tab once
     loginUrl: z.string().optional(),     // page that triggers the app's SSO (defaults to baseUrl)
+    interactive: z.boolean().default(true), // extension: if silent renewal fails, show the sign-in tab to the person
+    appToken: AppToken.optional(),       // pki-relay: call the API with the token the app's own SPA holds
+    oauth: OAuth.optional(),
+    password: Password.optional(),
+    session: Session.optional(),
+    proxy: Proxy.optional(),             // direct calls go through this forward proxy
+    tls: ClientTls.optional(),           // direct calls present this client certificate (workload mTLS)
     timeoutMs: z.number().int().min(1000).max(120000).default(15000),
     maxBytes: z.number().int().min(1024).max(50_000_000).default(5_000_000),
     maxHits: z.number().int().min(1).max(100).default(20),
@@ -86,6 +194,7 @@ const Config = z
   .object({
     apps: z.record(App),
     relay: z.object({ timeoutMs: z.number().int().default(20000) }).strict().default({ timeoutMs: 20000 }),
+    publicUrl: z.string().url().optional(), // where people's browsers reach the broker (OAuth callback, connect pages)
     consent: z
       .object({
         required: z.boolean().default(true),
@@ -100,6 +209,8 @@ const Config = z
 export type AppConfig = z.infer<typeof App> & { name: string };
 export type EndpointConfig = z.infer<typeof Endpoint>;
 export type MappingConfig = z.infer<typeof Mapping>;
+export type StepConfig = z.infer<typeof Step>;
+export type OAuthConfig = z.infer<typeof OAuth>;
 export type BrokerConfig = Omit<z.infer<typeof Config>, "apps"> & { apps: Record<string, AppConfig> };
 
 export function loadConfig(path = "apps.yaml"): BrokerConfig {
@@ -118,6 +229,11 @@ export function loadConfig(path = "apps.yaml"): BrokerConfig {
     }
     if (app.strategy === "browser") app.strategy = "pki-relay";
     if (app.strategy === "user-token" && !app.token) throw new Error(`${path}: app '${name}' uses user-token but has no token: { from: <header> }`);
+    if (app.strategy === "oauth" && !app.oauth) throw new Error(`${path}: app '${name}' uses oauth but has no oauth: block`);
+    if (app.strategy === "oauth" && !app.oauth!.issuer && !(app.oauth!.authorizationEndpoint && app.oauth!.tokenEndpoint))
+      throw new Error(`${path}: app '${name}': oauth needs an issuer (discovery) or authorizationEndpoint + tokenEndpoint`);
+    if (app.strategy === "password") app.password ??= { scheme: app.session ? "steps" : "auto", fields: ["username", "password"] };
+    if (app.appToken && app.strategy !== "pki-relay") throw new Error(`${path}: app '${name}': appToken only works with the browser relay`);
     app.baseUrl = app.baseUrl.replace(/\/+$/, "");
     apps[name] = app;
   }
