@@ -34,8 +34,8 @@ export async function signIn(user, { withCert = true, oidc = false } = {}) {
   try { await page.waitForURL(/chat\.lab\.test\/c\//, { timeout: 30000 }); }
   catch (e) { await page.screenshot({ path: `/out/signin-fail-${user}.png` }); state.failed = (await page.locator("body").innerText()).slice(0, 400); return { ctx, page, state }; }
   for (let i = 0; i < 50 && !state.token; i++) await sleep(100);
-  // README "Before production" step: serve relay-agent.js from LibreChat and set __BROKER_WS__ + session token.
-  await page.evaluate(([ws, tok]) => { window.__BROKER_WS__ = ws; window.__LIBRECHAT_TOKEN__ = tok; }, ["wss://broker.lab.test/relay", state.token]);
+  // The agent finds its own token (POST /api/auth/refresh, as LibreChat's client does): only the broker address is set.
+  await page.evaluate((ws) => { window.__BROKER_WS__ = ws; }, "wss://broker.lab.test/relay");
   await page.addScriptTag({ content: readFileSync("/frontend/relay-agent.js", "utf8") });
   await sleep(1500);
   return { ctx, page, state };

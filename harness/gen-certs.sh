@@ -17,18 +17,22 @@ mk() { # name subject extensions
 }
 
 # Simulated cert-gated apps (one TLS server, behaviour chosen by Host)
-APPS="records claims nocors strict cm9 saml oidc kerb session html"
+APPS="records claims nocors strict cm9 saml oidc kerb session html xml pdf paged ratelimit slow large ie signalr smlogin multi portal renego optcert spnego plain"
 SAN=$(for a in $APPS; do printf 'DNS:%s.internal.test,' "$a"; done); SAN=${SAN%,}
 mk server "/CN=pki-apps.internal.test" "subjectAltName=$SAN\nextendedKeyUsage=serverAuth"
 # Keycloak (OIDC provider with X.509 login) and the nginx edge for LibreChat + broker
 mk kc   "/CN=sso.internal.test" "subjectAltName=DNS:sso.internal.test\nextendedKeyUsage=serverAuth"
-mk edge "/CN=edge.lab.test"     "subjectAltName=DNS:chat.lab.test,DNS:broker.lab.test\nextendedKeyUsage=serverAuth"
+mk edge "/CN=edge.lab.test"     "subjectAltName=DNS:chat.lab.test,DNS:broker.lab.test,DNS:page.lab.test\nextendedKeyUsage=serverAuth"
 
 # Personal client certificates (CN = username); .p12 password is "test"
 for u in alice bob; do
   mk "$u" "/O=SIMULATED Org/OU=Staff/CN=$u" "extendedKeyUsage=clientAuth\nkeyUsage=digitalSignature"
   openssl pkcs12 -export -inkey "$u.key" -in "$u.crt" -certfile ca.crt -name "$u (sim Entrust)" -out "$u.p12" -passout pass:test
 done
+
+# A second certificate for alice (a different role), for apps that want one specific cert
+mk alice-ops "/O=SIMULATED Org/OU=Ops/CN=alice" "extendedKeyUsage=clientAuth\nkeyUsage=digitalSignature"
+openssl pkcs12 -export -inkey alice-ops.key -in alice-ops.crt -certfile ca.crt -name "alice Ops (sim Entrust)" -out alice-ops.p12 -passout pass:test
 
 rm -f ./*.csr ./*.ext
 chmod 644 ./*.key ./*.p12   # containers run as other users; these are throwaway test keys

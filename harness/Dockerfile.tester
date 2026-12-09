@@ -1,10 +1,13 @@
 FROM node:22-bookworm
-RUN apt-get update && apt-get install -y --no-install-recommends libnss3-tools && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends libnss3-tools krb5-user && rm -rf /var/lib/apt/lists/*
 WORKDIR /test
 RUN npm init -y >/dev/null && npm install --no-audit --no-fund playwright @modelcontextprotocol/sdk ws
 RUN npx playwright install --with-deps chromium
-# Real-Chromium client-cert behaviour: auto-select the (only) cert in the user's NSS store,
-# the way a managed desktop auto-selects the Entrust cert.
+# Real-Chromium client-cert behaviour, set the way a managed desktop sets it: auto-select the
+# person's Staff cert everywhere; multi.internal.test wants alice's Ops certificate specifically: the first matching rule wins.
+# Windows login: Kerberos is allowed for *.internal.test (the AD "intranet zone" equivalent).
+COPY chrome-policy.json /tmp/policy.json
+COPY sim-kerberos/krb5.conf /etc/krb5.conf
 RUN for d in /etc/chromium/policies/managed /etc/opt/chrome/policies/managed /etc/opt/chrome_for_testing/policies/managed; do \
-      mkdir -p $d && echo '{"AutoSelectCertificateForUrls":["{\"pattern\":\"https://[*.]internal.test\",\"filter\":{}}"]}' > $d/certs.json; done
+      mkdir -p $d && cp /tmp/policy.json $d/policy.json; done
 CMD ["node", "run.mjs"]

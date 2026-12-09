@@ -1,0 +1,8 @@
+{
+  "AutoSelectCertificateForUrls": [
+    "{\"pattern\":\"https://multi.internal.test:8443\",\"filter\":{\"SUBJECT\":{\"OU\":\"Ops\"}}}",
+    "{\"pattern\":\"https://[*.]internal.test\",\"filter\":{\"SUBJECT\":{\"OU\":\"Staff\"}}}"
+  ],
+  "AuthServerAllowlist": "*.internal.test",
+  "DisableAuthNegotiateCnameLookup": true
+}

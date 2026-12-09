@@ -53,8 +53,11 @@ export class Adapter {
 
   async fetch(ctx: CallContext, app: AppConfig, id: string): Promise<Result<Item>> {
     const ep = app.fetch;
-    // Search results from HTML apps carry the item's own link as its id; allow that, same origin only.
-    const path = /^https?:\/\//i.test(id) ? id : fillUrl(ep.path, this.vars(app, ep, { id }));
+    // Search results from HTML apps carry the item's own link as their id (absolute, or relative to
+    // the app's host). Fetch those as-is; sameOrigin() still refuses anything off the app's origin.
+    const path = /^https?:\/\//i.test(id) ? id
+      : /^\/(?!\/)/.test(id) ? new URL(id, new URL(app.baseUrl).origin).toString()
+      : fillUrl(ep.path, this.vars(app, ep, { id }));
     const { doc, res } = await this.call(ctx, app, ep, path, this.vars(app, ep, { id }));
     const item = mapItem(doc, ep.response, app.baseUrl);
     if (!item.url) item.url = res.finalUrl;
@@ -93,7 +96,9 @@ export class Adapter {
 
     let res = await send(this.hub, ctx.user, app, req, audit);
     if (res.status === 429 || res.status === 503) {
-      const wait = Number(res.headers["retry-after"]);
+      // Browsers hide Retry-After from cross-origin pages unless the app exposes it; then assume 1s.
+      const ra = res.headers["retry-after"];
+      const wait = ra === undefined ? 1 : Number(ra);
       if (Number.isFinite(wait) && wait >= 0 && wait <= MAX_RETRY_WAIT_S) {
         await new Promise((r) => setTimeout(r, Math.max(wait, 0.2) * 1000));
         res = await send(this.hub, ctx.user, app, req, audit);
@@ -103,6 +108,9 @@ export class Adapter {
     const textForErrors = res.text ?? "";
     if (res.status >= 400) {
       const e = httpError(app.name, title, res.status, res.headers, textForErrors);
+      // Through the page, CORS hides WWW-Authenticate, so a 401 can't be told apart further.
+      if (res.via === "page" && res.status === 401 && !res.headers["www-authenticate"] && e.kind === "denied")
+        throw new BrokerError("login_required", `${title} says you're not signed in (401). If it's an intranet app that uses Windows login, its address must be in the browser's integrated-authentication allowlist; otherwise open ${app.loginUrl ?? app.baseUrl} in a tab and sign in.`, app.name);
       if (app.strategy === "user-token" && e.kind === "denied" && res.status === 401)
         throw new BrokerError("token_rejected", `${title} rejected your personal access token (401). It may have expired or been revoked; create a new one and update it in LibreChat.`, app.name);
       throw e;

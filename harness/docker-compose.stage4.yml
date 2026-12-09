@@ -1,0 +1,40 @@
+# Stage 4: edge cases. Layer on docker-compose.yml:
+#   COMPOSE_FILE=docker-compose.yml:docker-compose.stage4.yml
+services:
+  keycloak:
+    image: quay.io/keycloak/keycloak:latest
+    command: >
+      start-dev --import-realm --hostname=https://sso.internal.test:8443 --http-enabled=false --https-port=8443
+      --https-certificate-file=/certs/kc.crt --https-certificate-key-file=/certs/kc.key
+      --https-client-auth=request --truststore-paths=/certs/ca.crt
+    environment: { KC_BOOTSTRAP_ADMIN_USERNAME: admin, KC_BOOTSTRAP_ADMIN_PASSWORD: admin-lab }
+    volumes: ["./stage3/lab-realm.json:/opt/keycloak/data/import/lab-realm.json:ro", "./certs:/certs:ro"]
+    networks: { lab: { aliases: [sso.internal.test] } }
+  broker:
+    environment:
+      APPS_CONFIG: /config/apps.stage4.yaml
+      OIDC_ISSUER: https://sso.internal.test:8443/realms/lab
+      OIDC_CLIENT_ID: librechat,broker-tests
+      NODE_EXTRA_CA_CERTS: /certs/ca.crt
+    volumes: ["./apps.stage4.yaml:/config/apps.stage4.yaml:ro", "./certs/ca.crt:/certs/ca.crt:ro", "broker-data:/data", "./out:/out"]
+  pkiapps:
+    environment: { LIBRECHAT_ORIGIN: "https://page.lab.test,https://chat.lab.test" }
+    networks: { lab: { aliases: [records.internal.test, claims.internal.test, nocors.internal.test, strict.internal.test, cm9.internal.test, saml.internal.test, oidc.internal.test, kerb.internal.test, session.internal.test, html.internal.test, pkiapps.internal.test,
+      xml.internal.test, pdf.internal.test, paged.internal.test, ratelimit.internal.test, slow.internal.test, large.internal.test, ie.internal.test, signalr.internal.test, smlogin.internal.test, multi.internal.test, portal.internal.test, renego.internal.test, optcert.internal.test, plain.internal.test] } }
+  confluence:
+    networks: { lab: { aliases: [confluence.internal.test, jira.internal.test] } }
+  kerberos:
+    build: { context: ./sim-kerberos }
+    volumes: ["./certs:/certs:ro"]
+    networks: { lab: { aliases: [kdc.internal.test, spnego.internal.test] } }
+  shim:
+    environment: { BROKER_WS: "wss://broker.lab.test/relay" }
+  edge:
+    image: nginx:alpine
+    volumes: ["./stage4/nginx.conf:/etc/nginx/nginx.conf:ro", "./certs:/certs:ro"]
+    networks: { lab: { aliases: [page.lab.test, broker.lab.test] } }
+  tester:
+    environment: { NODE_EXTRA_CA_CERTS: /certs/ca.crt }
+    volumes: ["./test:/test/t:ro", "./certs:/certs:ro", "./out:/out", "../mcp-identity-broker/frontend:/frontend:ro", "../mcp-identity-broker/extension:/extension-src:ro"]
+volumes:
+  broker-data: {}

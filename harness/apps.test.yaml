@@ -5,11 +5,13 @@ apps:
     baseUrl: http://confluence.internal.test:8090
     patHeader: X-Confluence-PAT
     search:
-      path: /rest/api/content/search
+      path: "/rest/api/search?cql={cql}&limit={limit}"
       cqlTemplate: 'text ~ "{query}" order by lastmodified desc'
       limit: 15
+      response: { list: results, id: content.id, title: title, snippet: excerpt, url: url }
     fetch:
-      path: /rest/api/content/{id}?expand=body.storage,space,version
+      path: "/rest/api/content/{id}?expand=body.storage,space,version"
+      response: { title: title, url: _links.webui, content: body.storage.value, contentFormat: html }
   records-portal:
     strategy: pki-relay
     baseUrl: https://records.internal.test:8443
@@ -33,7 +35,9 @@ apps:
   content-manager:
     strategy: pki-relay
     baseUrl: https://cm9.internal.test:8443
-    search: { path: "/ServiceAPI/Record?q=anyWord:{query}&properties=RecordTitle,RecordNumber&format=json", method: GET }
-    fetch: { path: "/ServiceAPI/Record/{id}?properties=RecordTitle,RecordNumber&format=json", method: GET }
+    search: { path: "/ServiceAPI/Record?q=anyWord:{query}&properties=RecordTitle,RecordNumber&format=json", response: { list: Results, id: Uri, title: RecordTitle.Value, snippet: RecordNumber.Value } }
+    fetch: { path: "/ServiceAPI/Record/{id}?properties=RecordTitle,RecordNumber&format=json", response: { title: Results.0.RecordTitle.Value } }
 relay:
   timeoutMs: 8000
+consent:
+  store: /tmp/grants.json

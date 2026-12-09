@@ -27,7 +27,7 @@ async function ask(s, text, shot) {
   const { page } = s;
   await page.goto("https://chat.lab.test/c/new"); await sleep(1500);
   if (!(await page.evaluate(() => !!window.__BROKER_WS__))) {
-    await page.evaluate(([ws, tok]) => { window.__BROKER_WS__ = ws; window.__LIBRECHAT_TOKEN__ = tok; }, ["wss://broker.lab.test/relay", s.state.token]);
+    await page.evaluate((ws) => { window.__BROKER_WS__ = ws; }, "wss://broker.lab.test/relay");
     await page.addScriptTag({ content: readFileSync("/frontend/relay-agent.js", "utf8") }); await sleep(1200);
   }
   const box = page.locator("textarea").first(); await box.click(); await box.fill(text); await page.keyboard.press("Enter");
@@ -37,6 +37,15 @@ async function ask(s, text, shot) {
   return out.slice(Math.max(0, out.indexOf("TOOL RESULT")));
 }
 const REUSE = process.env.EXPECT_REUSE === "1";
+/** The broker's consent dialog, shown in the LibreChat page itself. Returns how many connectors it listed. */
+async function approve(s) {
+  const card = s.page.locator("#mcp-broker-ui .card");
+  try { await card.waitFor({ timeout: 8000 }); } catch { return 0; }
+  const n = await s.page.locator("#mcp-broker-ui li").count();
+  await s.page.screenshot({ path: `/out/s3-consent-${Date.now()}.png` });
+  await s.page.locator("#mcp-broker-ui button.primary").click(); await sleep(800);
+  return n;
+}
 
 const A = await signIn("alice", { oidc: true });
 if (A.state.failed) { check("alice signs in via Keycloak with her certificate", false, A.state.failed + "\nnav: " + A.state.nav.join(" -> ")); process.exit(0); }
@@ -52,13 +61,16 @@ if (REUSE) { await A.ctx.close(); done(); }
 
 await pickModelAndMcp(A, "alice");
 await applog(true);
-let out = await ask(A, "search: roadmap", "s3-alice-search");
+let out = await ask(A, "search: roadmap", "s3-alice-consent");
+check("alice: first search touches nothing and asks for approval", /consent_required/.test(out) && !/REC-2002/.test(out), out.slice(0, 500));
+check("alice: approval dialog appeared inside LibreChat listing the connectors", (await approve(A)) >= 6);
+out = await ask(A, "search: roadmap", "s3-alice-search");
 check("alice (SSO): search returns Confluence + cert-gated records as her", /Quarterly Budget Review/.test(out) && /REC-2002/.test(out) && /Claim 77/.test(out), out.slice(0, 1100));
 let log = (await applog()).filter((l) => l.method === "GET" && l.host === "records.internal.test");
 check("X-User-Id sent by LibreChat matched the relay identity; app saw CN=alice", log.length > 0 && log.every((l) => l.cn === "alice"), JSON.stringify(log.map((l) => l.cn)));
 const cmLog = (await applog()).filter((l) => l.host === "cm9.internal.test" && l.method === "GET");
 check("CM9 (simulated ServiceAPI): request reached it with alice's cert", cmLog.length > 0 && cmLog[0].cn === "alice", JSON.stringify(cmLog[0] ?? null));
-check("CM9: its records appear in search results", /\[content-manager\]/.test(out), "CM9 returned 2 records for alice, but the broker's generic parser only reads `results`/`items` with id/title, not CM9's `Results` / `Uri` / `RecordTitle.Value`");
+check("CM9: its records appear in search results", /\[content-manager\] Roadmap - steering committee minutes/.test(out), out.slice(0, 1100));
 out = await ask(A, "fetch: content-manager 9000000102", "s3-alice-cm9-fetch");
 check("CM9: fetch by Uri returns the record JSON to the model", /restricted board paper/.test(out), out.slice(0, 500));
 
@@ -66,10 +78,12 @@ const B = await signIn("bob", { oidc: true });
 check("bob signs in via Keycloak with his own certificate", !B.state.failed && !!B.state.token, B.state.failed ?? "");
 await pickModelAndMcp(B, "bob");
 await applog(true);
+await ask(B, "search: roadmap", "s3-bob-consent");
+await approve(B);
 out = await ask(B, "search: roadmap", "s3-bob-search");
 check("bob (SSO): only his entitlements", /Platform Roadmap 2027/.test(out) && !/Quarterly Budget Review/.test(out) && !/REC-2002/.test(out), out.slice(0, 600));
 out = await ask(B, "fetch: content-manager 9000000102", "s3-bob-cm9-denied");
-check("CM9: bob is refused alice-only record", /content-manager error 404|denied/.test(out), out.slice(0, 300));
+check("CM9: bob is refused alice-only record", /content-manager \((not_found|denied)\)/.test(out), out.slice(0, 300));
 await A.ctx.close(); await B.ctx.close();
 done();
 function done() { const failed = results.filter((x) => !x.ok); console.log(`\n${results.length - failed.length}/${results.length} passed`); if (failed.length) console.log("FAILED:\n - " + failed.map((f) => f.name).join("\n - ")); process.exit(0); }

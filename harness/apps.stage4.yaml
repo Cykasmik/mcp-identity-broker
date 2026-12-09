@@ -1,0 +1,174 @@
+# Stage 4: every edge case the broker claims to handle, one connector each, pointed at simulators.
+apps:
+  confluence:
+    title: Confluence (sim)
+    strategy: user-token
+    baseUrl: http://confluence.internal.test:8090
+    token: { from: X-Confluence-PAT }
+    search:
+      path: "/rest/api/search?cql={cql}&limit={limit}"
+      cqlTemplate: 'text ~ "{query}" order by lastmodified desc'
+      limit: 10
+      response: { list: results, id: content.id, title: title, snippet: excerpt, url: url }
+    fetch:
+      path: "/rest/api/content/{id}?expand=body.storage,space,version"
+      response: { title: title, url: _links.webui, content: body.storage.value, contentFormat: html }
+  jira:
+    title: Jira (sim)
+    strategy: user-token
+    baseUrl: http://jira.internal.test:8090
+    token: { from: X-Jira-PAT }
+    search:
+      path: "/rest/api/2/search?jql={cql}&fields=summary"
+      cqlTemplate: 'text ~ "{query}"'   # same quoting rules work for JQL
+      response: { list: issues, id: key, title: fields.summary }
+    fetch:
+      path: /rest/api/2/issue/{id}
+      response: { title: fields.summary, content: fields.description }
+  records-portal:
+    title: Records portal
+    strategy: pki-relay
+    baseUrl: https://records.internal.test:8443
+    search: { path: "/api/search?q={query}" }
+    fetch: { path: "/api/records/{id}", response: { content: body } }
+  nocors-app:
+    title: No-CORS app
+    strategy: pki-relay
+    baseUrl: https://nocors.internal.test:8443
+    search: { path: "/api/search?q={query}" }
+    fetch: { path: "/api/records/{id}" }
+  strict-app:
+    title: Strict-CORS app
+    strategy: pki-relay
+    baseUrl: https://strict.internal.test:8443
+    search: { path: "/api/search?q={query}" }
+    fetch: { path: "/api/records/{id}" }
+  content-manager:
+    title: Content Manager (sim)
+    strategy: pki-relay
+    baseUrl: https://cm9.internal.test:8443
+    search: { path: "/ServiceAPI/Record?q=anyWord:{query}&properties=RecordTitle,RecordNumber&format=json", response: { list: Results, id: Uri, title: RecordTitle.Value, snippet: RecordNumber.Value } }
+    fetch: { path: "/ServiceAPI/Record/{id}?properties=RecordTitle,RecordNumber&format=json", response: { title: Results.0.RecordTitle.Value } }
+  assets-soap:
+    title: Asset register (SOAP)
+    strategy: pki-relay
+    baseUrl: https://xml.internal.test:8443
+    search:
+      path: /Search.asmx
+      method: POST
+      readOnly: true
+      contentType: text/xml; charset=utf-8
+      headers: { SOAPAction: '"urn:sim-assets/Search"' }
+      body: '<?xml version="1.0"?><soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/"><soap:Body><Search xmlns="urn:sim-assets"><Term>{query}</Term></Search></soap:Body></soap:Envelope>'
+      response: { list: Envelope.Body.SearchResponse.SearchResult.Doc, id: "@id", title: Title }
+    fetch: { path: "/Document.asmx/Get?id={id}", response: { title: Document.Title, content: Document.Body } }
+  fleet-pdf:
+    title: Fleet reports (PDF)
+    strategy: pki-relay
+    baseUrl: https://pdf.internal.test:8443
+    search: { path: "/api/search?q={query}" }
+    fetch: { path: "/files/{id}.pdf" }
+  paged:
+    title: Paged app
+    strategy: pki-relay
+    baseUrl: https://paged.internal.test:8443
+    search: { path: "/api/search?q={query}", paging: { param: page, start: 1, step: 1, maxPages: 3 } }
+    fetch: { path: "/api/items/{id}" }
+  ratelimited:
+    title: Rate-limited app
+    strategy: pki-relay
+    baseUrl: https://ratelimit.internal.test:8443
+    search: { path: "/api/search?q={query}" }
+    fetch: { path: "/api/items/{id}" }
+  slow-app:
+    title: Slow app
+    strategy: pki-relay
+    baseUrl: https://slow.internal.test:8443
+    timeoutMs: 3000
+    search: { path: "/api/search?q={query}" }
+    fetch: { path: "/api/items/{id}" }
+  large-app:
+    title: Oversized app
+    strategy: pki-relay
+    baseUrl: https://large.internal.test:8443
+    maxBytes: 100000
+    search: { path: "/api/search?q={query}" }
+    fetch: { path: "/api/items/{id}" }
+  ie-app:
+    title: IE-mode app
+    strategy: pki-relay
+    baseUrl: https://ie.internal.test:8443
+    search: { path: "/search?q={query}" }
+    fetch: { path: "/item/{id}" }
+  signalr-app:
+    title: Live board (SignalR)
+    strategy: pki-relay
+    baseUrl: https://signalr.internal.test:8443
+    search: { path: "/board?q={query}" }
+    fetch: { path: "/item/{id}" }
+  siteminder-app:
+    title: SiteMinder-protected app
+    strategy: pki-relay
+    baseUrl: https://smlogin.internal.test:8443
+    search: { path: "/api/search?q={query}" }
+    fetch: { path: "/api/items/{id}" }
+  saml-app:
+    title: SAML app
+    strategy: pki-relay
+    baseUrl: https://saml.internal.test:8443
+    search: { path: "/api/search?q={query}" }
+    fetch: { path: "/api/items/{id}" }
+  fake-negotiate:
+    title: Negotiate-only app (no KDC)
+    strategy: pki-relay
+    baseUrl: https://kerb.internal.test:8443
+    search: { path: "/api/search?q={query}" }
+    fetch: { path: "/api/items/{id}" }
+  intranet-kerberos:
+    title: Intranet (Windows login)
+    strategy: pki-relay
+    baseUrl: https://spnego.internal.test
+    auditHeader: true
+    search: { path: "/api/search.cgi?q={query}" }
+    fetch: { path: "/api/search.cgi?id={id}" }
+  iis-renego:
+    title: IIS app (cert on /secure)
+    strategy: pki-relay
+    baseUrl: https://renego.internal.test:8444
+    search: { path: "/secure/search?q={query}" }
+    fetch: { path: "/secure/item/{id}" }
+  optional-cert:
+    title: Optional-cert app
+    strategy: pki-relay
+    baseUrl: https://optcert.internal.test:8445
+    search: { path: "/api/search?q={query}" }
+    fetch: { path: "/api/items/{id}" }
+  ops-app:
+    title: Ops app (needs Ops cert)
+    strategy: pki-relay
+    baseUrl: https://multi.internal.test:8443
+    search: { path: "/api/search?q={query}" }
+    fetch: { path: "/api/items/{id}" }
+  plain-http:
+    title: Plain-http app
+    strategy: pki-relay
+    baseUrl: http://plain.internal.test:8080
+    search: { path: "/api/search?q={query}" }
+    fetch: { path: "/api/items/{id}" }
+  session-app:
+    title: Session-cookie app
+    strategy: pki-relay
+    baseUrl: https://session.internal.test:8443
+    loginUrl: https://session.internal.test:8443/login
+    search: { path: "/api/items?q={query}" }
+    fetch: { path: "/api/items/{id}" }
+  portal:
+    title: Depot portal (HTML)
+    strategy: pki-relay
+    baseUrl: https://portal.internal.test:8443
+    search: { path: "/search?q={query}", format: html, response: { list: tr.hit, id: "a@href", title: a, snippet: .sum } }
+    fetch: { path: "/doc/{id}", format: html }
+relay:
+  timeoutMs: 8000
+consent:
+  store: /data/grants.json

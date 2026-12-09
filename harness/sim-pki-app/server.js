@@ -15,6 +15,18 @@ const HOSTS = {
   "kerb.internal.test":    { mode: "kerb",    cors: "full" },  // 401 WWW-Authenticate: Negotiate
   "session.internal.test": { mode: "session", cors: "full" },  // cert at /login, then cookie for /api
   "html.internal.test":    { mode: "html",    cors: "full" },  // web UI only, no JSON API
+  // Stage 4 edge cases
+  "xml.internal.test":      { mode: "soap",      cors: "full" },   // SOAP: search is a read-only POST
+  "pdf.internal.test":      { mode: "pdf",       cors: "full" },   // documents are PDFs
+  "paged.internal.test":    { mode: "paged",     cors: "full" },   // 2 results per page
+  "ratelimit.internal.test":{ mode: "ratelimit", cors: "full" },   // every other request: 429 Retry-After: 1
+  "slow.internal.test":     { mode: "slow",      cors: "full" },   // answers after 20 s
+  "large.internal.test":    { mode: "large",     cors: "full" },   // 3 MB response
+  "ie.internal.test":       { mode: "ie",        cors: "full" },   // IE-mode page
+  "signalr.internal.test":  { mode: "signalr",   cors: "full" },   // SignalR shell page
+  "smlogin.internal.test":  { mode: "smlogin",   cors: "full" },   // SiteMinder login form, 200
+  "multi.internal.test":    { mode: "multi",     cors: "full" },   // needs the person's Ops certificate
+  "portal.internal.test":   { mode: "portal",    cors: "full" },   // HTML-only search UI
 };
 const RECORDS = [
   { id: "REC-1001", title: "Roadmap briefing pack", snippet: "Briefing on the platform roadmap", acl: ["alice", "bob"] },
@@ -25,17 +37,33 @@ const DOCS = [
   { id: "D-78", name: "Claim 78 R&D \"plan\" review", summary: "Special chars doc", acl: ["alice"] },
 ];
 const log = [];
+const rateCount = {};
+function tinyPdf(line) {
+  const objs = ["<< /Type /Catalog /Pages 2 0 R >>", "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 100] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>", null,
+    "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"];
+  const stream = `BT /F1 12 Tf 10 50 Td (${line}) Tj ET`;
+  objs[3] = `<< /Length ${stream.length} >>\nstream\n${stream}\nendstream`;
+  let out = "%PDF-1.4\n"; const offs = [];
+  objs.forEach((o, i) => { offs.push(out.length); out += `${i + 1} 0 obj\n${o}\nendobj\n`; });
+  const x = out.length;
+  out += `xref\n0 ${objs.length + 1}\n0000000000 65535 f \n` + offs.map((o) => `${String(o).padStart(10, "0")} 00000 n \n`).join("");
+  return Buffer.from(out + `trailer\n<< /Size ${objs.length + 1} /Root 1 0 R >>\nstartxref\n${x}\n%%EOF\n`, "latin1");
+}
+const readBody = (req) => new Promise((r) => { let b = ""; req.on("data", (c) => (b += c)); req.on("end", () => r(b)); });
+const html = (res, code, body, h = {}) => { res.writeHead(code, { "content-type": "text/html; charset=utf-8", ...h }); res.end(body); };
 const send = (res, code, obj, h = {}) => { res.writeHead(code, { "content-type": "application/json", ...h }); res.end(JSON.stringify(obj)); };
 
 https.createServer({
   key: fs.readFileSync("/certs/server.key"), cert: fs.readFileSync("/certs/server.crt"),
   ca: fs.readFileSync("/certs/ca.crt"), requestCert: true, rejectUnauthorized: true,
-}, (req, res) => {
+}, async (req, res) => {
   const host = (req.headers.host || "").split(":")[0];
   const cfg = HOSTS[host];
   const cn = req.socket.getPeerCertificate()?.subject?.CN;
   const u = new URL(req.url, `https://${host}`);
-  log.push({ host, method: req.method, path: u.pathname + u.search, cn, origin: req.headers.origin, actingVia: req.headers["x-acting-via"] });
+  const ou = req.socket.getPeerCertificate()?.subject?.OU;
+  log.push({ host, method: req.method, path: u.pathname + u.search, cn, ou, origin: req.headers.origin, actingVia: req.headers["x-acting-via"] });
   console.log(JSON.stringify(log.at(-1)));
   if (!cfg) return send(res, 404, { error: "unknown host" });
   const cors = {};
@@ -45,11 +73,11 @@ https.createServer({
     cors["vary"] = "Origin";
   }
   if (req.method === "OPTIONS") {
-    if (cfg.cors !== "none") cors["access-control-allow-methods"] = "GET";
+    if (cfg.cors !== "none") cors["access-control-allow-methods"] = "GET, POST";
     if (cfg.cors === "full") cors["access-control-allow-headers"] = req.headers["access-control-request-headers"] || "";
     res.writeHead(204, cors); return res.end();
   }
-  if (req.method !== "GET") return send(res, 405, { error: "read-only" }, cors);
+  if (req.method !== "GET" && cfg.mode !== "soap") return send(res, 405, { error: "read-only" }, cors);
   const match = (text, q) => text.toLowerCase().includes((q || "").toLowerCase());
   const cookie = req.headers.cookie || "";
   if (cfg.mode === "saml") {
@@ -69,6 +97,59 @@ https.createServer({
   if (cfg.mode === "html") {
     res.writeHead(200, { "content-type": "text/html; charset=utf-8", "set-cookie": "ASP.NET_SessionId=abc; path=/; secure; HttpOnly", ...cors });
     return res.end("<!doctype html><html><head><title>Legacy Portal</title></head><body><form action=\"/search\"><input name=q></form></body></html>");
+  }
+  if (cfg.mode === "soap") {
+    const DOCS2 = [{ id: "00042", title: "Asset register 2026", acl: ["alice", "bob"] }, { id: "00043", title: "Asset disposal (restricted)", acl: ["alice"] }];
+    if (req.method === "POST" && u.pathname === "/Search.asmx") {
+      const body = await readBody(req);
+      const term = (/<Term>([\s\S]*?)<\/Term>/.exec(body) || [])[1] || "";
+      const rows = DOCS2.filter((d) => d.acl.includes(cn) && match(d.title, term.replace(/&amp;/g, "&")));
+      res.writeHead(200, { "content-type": "text/xml; charset=utf-8", ...cors });
+      return res.end(`<?xml version="1.0" encoding="utf-8"?><soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/"><soap:Body><SearchResponse xmlns="urn:sim-assets"><SearchResult>${rows.map((d) => `<Doc id="${d.id}"><Title>${d.title}</Title></Doc>`).join("")}</SearchResult></SearchResponse></soap:Body></soap:Envelope>`);
+    }
+    if (req.method === "POST") return send(res, 405, { error: "only search is POST" }, cors);
+    const d = DOCS2.find((x) => x.id === u.searchParams.get("id"));
+    if (u.pathname === "/Document.asmx/Get" && d && d.acl.includes(cn)) {
+      res.writeHead(200, { "content-type": "text/xml", ...cors });
+      return res.end(`<?xml version="1.0"?><Document id="${d.id}"><Title>${d.title}</Title><Body>Asset text for ${d.title}</Body></Document>`);
+    }
+    return send(res, 404, { error: "not found" }, cors);
+  }
+  if (cfg.mode === "pdf") {
+    if (u.pathname === "/api/search") return send(res, 200, { results: [{ id: "F-1", title: "Fleet report (PDF)" }].filter((r) => match(r.title, u.searchParams.get("q"))) }, cors);
+    if (u.pathname === "/files/F-1.pdf") { const b = tinyPdf(`Fleet report for ${cn}: 12 vehicles serviced`); res.writeHead(200, { "content-type": "application/pdf", "content-length": b.length, ...cors }); return res.end(b); }
+    return send(res, 404, { error: "not found" }, cors);
+  }
+  if (cfg.mode === "paged") {
+    const page = Number(u.searchParams.get("page") || 1);
+    const all = Array.from({ length: 6 }, (_, i) => ({ id: `P-${i + 1}`, title: `Paged result ${i + 1}` }));
+    return send(res, 200, { page, items: all.slice((page - 1) * 2, page * 2) }, cors);
+  }
+  if (cfg.mode === "ratelimit") {
+    const n = (rateCount[cn] = (rateCount[cn] || 0) + 1);
+    if (n % 2 === 1) return send(res, 429, { error: "slow down" }, { "retry-after": "1", ...cors });
+    return send(res, 200, { results: [{ id: "RL-1", title: "Rate limited result" }] }, cors);
+  }
+  if (cfg.mode === "slow") { await new Promise((r) => setTimeout(r, 20000)); return send(res, 200, { results: [] }, cors); }
+  if (cfg.mode === "large") return send(res, 200, { results: [{ id: "L-1", title: "Big", blob: "x".repeat(3_000_000) }] }, cors);
+  if (cfg.mode === "ie") return html(res, 200, '<!doctype html><html><head><meta http-equiv="X-UA-Compatible" content="IE=8"><title>Legacy</title></head><body><object classid="clsid:0000"></object></body></html>', cors);
+  if (cfg.mode === "signalr") return html(res, 200, '<!doctype html><html><head><script src="/signalr/hubs"></script><title>Live board</title></head><body><div id="board"></div></body></html>', cors);
+  if (cfg.mode === "smlogin") return html(res, 200, '<!doctype html><html><head><title>Sign in</title></head><body><form method="post" action="/siteminderagent/forms/login.fcc"><input name="USER"><input type="password" name="PASSWORD"><input type="hidden" name="SMAGENTNAME" value="x"></form></body></html>', cors);
+  if (cfg.mode === "multi") {
+    if (ou !== "Ops") return send(res, 403, { error: `This app needs your Ops certificate (got OU=${ou})` }, cors);
+    if (u.pathname === "/api/search") return send(res, 200, { results: [{ id: "OPS-1", title: `Ops roster (seen as ${cn}, OU=${ou})` }] }, cors);
+    return send(res, 200, { id: "OPS-1", title: "Ops roster", body: "Ops detail" }, cors);
+  }
+  if (cfg.mode === "portal") {
+    const ROWS = [{ id: 7, title: "Depot opening hours", sum: "Hours for all depots" }, { id: 8, title: "Depot contacts", sum: "Phone list" }];
+    if (u.pathname === "/search") {
+      const rows = ROWS.filter((r) => match(r.title + r.sum, u.searchParams.get("q")));
+      return html(res, 200, `<!doctype html><html><head><title>Portal search</title></head><body><nav>Home | Search</nav><table id="results">${rows.map((r) => `<tr class="hit"><td><a href="/doc/${r.id}">${r.title}</a></td><td class="sum">${r.sum}</td></tr>`).join("")}</table></body></html>`, cors);
+    }
+    const m = /^\/doc\/(\d+)$/.exec(u.pathname);
+    const r = m && ROWS.find((x) => String(x.id) === m[1]);
+    if (r) return html(res, 200, `<!doctype html><html><head><title>${r.title}</title><script>track()</script></head><body><nav>Home</nav><main><h1>${r.title}</h1><p>${r.sum}. Visible to ${cn}.</p></main></body></html>`, cors);
+    return html(res, 404, "<html><body>Not found</body></html>", cors);
   }
   if (cfg.mode === "cm9") {
     // Shape follows the CM9 ServiceAPI: {Results:[{Uri, TrimType, RecordNumber:{Value}, RecordTitle:{Value}}], TotalResults, ...}
@@ -121,6 +202,41 @@ https.createServer({
   }
   send(res, 404, { error: "not found" }, cors);
 }).listen(8443, () => console.log("sim-pki-apps on :8443 (mTLS)"));
+
+const tls = require("node:tls");
+const keys = { key: fs.readFileSync("/certs/server.key"), cert: fs.readFileSync("/certs/server.crt"), ca: fs.readFileSync("/certs/ca.crt") };
+const corsFor = (req) => ORIGINS.includes(req.headers.origin) ? { "access-control-allow-origin": req.headers.origin, "access-control-allow-credentials": "true", vary: "Origin" } : {};
+
+// IIS-style "require certificate on /secure only": no certificate at the handshake, then a
+// renegotiation to ask for one. TLS 1.3 has no renegotiation, so IIS answers 403.7 instead.
+https.createServer({ ...keys, requestCert: false }, (req, res) => {
+  const cors = corsFor(req);
+  if (req.method === "OPTIONS") { res.writeHead(204, { ...cors, "access-control-allow-headers": req.headers["access-control-request-headers"] || "" }); return res.end(); }
+  log.push({ host: "renego", path: req.url, tls: req.socket.getProtocol() }); console.log(JSON.stringify(log.at(-1)));
+  if (!req.url.startsWith("/secure")) return send(res, 200, { results: [{ id: "PUB-1", title: "Public notice" }] }, cors);
+  if (req.socket.getProtocol() === "TLSv1.3")
+    return html(res, 403, "<html><head><title>403 - Forbidden: Access is denied.</title></head><body><h2>HTTP Error 403.7 - Forbidden</h2><p>The page you are attempting to access requires your browser to have a Secure Sockets Layer (SSL) client certificate that the Web server recognizes.</p></body></html>", cors);
+  req.socket.renegotiate({ requestCert: true, rejectUnauthorized: true }, (e) => {
+    if (e) return html(res, 403, "<h2>HTTP Error 403.7 - Forbidden</h2>", cors);
+    send(res, 200, { results: [{ id: "SEC-1", title: `Secure item for ${req.socket.getPeerCertificate()?.subject?.CN}` }] }, cors);
+  });
+}).listen(8444);
+
+// Optional client certificate: use it if offered, otherwise fall back to a login page.
+https.createServer({ ...keys, requestCert: true, rejectUnauthorized: false }, (req, res) => {
+  const cors = corsFor(req);
+  const cn = req.socket.authorized ? req.socket.getPeerCertificate()?.subject?.CN : null;
+  log.push({ host: "optcert", path: req.url, cn }); console.log(JSON.stringify(log.at(-1)));
+  if (!cn) return html(res, 200, '<!doctype html><html><head><title>Sign in</title></head><body><form action="/login.aspx" method="post"><input name="u"><input type="password" name="p"></form></body></html>', cors);
+  send(res, 200, { results: [{ id: "OPT-1", title: `Optional-cert item for ${cn}` }] }, cors);
+}).listen(8445);
+
+// Plain http:// app (no TLS at all), still common inside old networks.
+http.createServer((req, res) => {
+  const cors = corsFor(req);
+  log.push({ host: "plain", path: req.url }); console.log(JSON.stringify(log.at(-1)));
+  send(res, 200, { results: [{ id: "H-1", title: "Plain http notice" }] }, cors);
+}).listen(8080);
 
 // Test-only side channel so the test can see which cert each request arrived with.
 http.createServer((req, res) => {

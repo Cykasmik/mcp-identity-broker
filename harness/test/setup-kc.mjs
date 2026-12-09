@@ -15,4 +15,10 @@ if (!x.authenticationConfig) await adm("POST", `/authentication/executions/${x.i
   "x509-cert-auth.regular-expression": "(.*?)(?:$)", "x509-cert-auth.canonical-dn-enabled": "false",
   "x509-cert-auth.confirmation-page-disallowed": "true", "x509-cert-auth.crl-checking-enabled": "false", "x509-cert-auth.ocsp-checking-enabled": "false" } });
 await adm("PUT", "", { realm: "lab", browserFlow: F });
+// Test-only: a direct-grant client and passwords so tests can mint real access tokens without a browser.
+await adm("POST", "/clients", { clientId: "broker-tests", publicClient: true, directAccessGrantsEnabled: true, standardFlowEnabled: false });
+for (const u of await adm("GET", "/users")) {
+  await adm("PUT", `/users/${u.id}`, { ...u, emailVerified: true, firstName: u.firstName || u.username, lastName: u.lastName || "Lab", requiredActions: [] });
+  await adm("PUT", `/users/${u.id}/reset-password`, { type: "password", value: `${u.username}-lab-password`, temporary: false });
+}
 console.log("keycloak ready; browserFlow =", (await adm("GET", "")).browserFlow);

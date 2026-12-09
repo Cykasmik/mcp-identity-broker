@@ -5,6 +5,7 @@ RUN npm install --no-audit --no-fund
 COPY src ./src
 RUN npm run build && npm prune --omit=dev
 COPY frontend ./frontend
-RUN mkdir -p data && chown node:node data
+COPY extension ./extension
+RUN mkdir -p data /data && chown node:node data /data
 USER node
 CMD ["node", "dist/server.js"]
