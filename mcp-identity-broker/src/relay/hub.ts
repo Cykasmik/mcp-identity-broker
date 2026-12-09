@@ -64,6 +64,8 @@ export interface ConsentHandlers {
 }
 
 interface Peer { ws: WebSocket; extension: null | { version: string; hosts: string[] } }
+export interface ApprovalAsk { code: string; action: string; agent?: string; apps: { name: string; title: string }[] }
+interface Asking { user: string; apps: Set<string>; resolve: (d: Record<string, boolean>) => void; timer: NodeJS.Timeout }
 interface Pending { resolve: (r: RelayResponse) => void; reject: (e: RelayError) => void; timer: NodeJS.Timeout; user: string }
 
 type VerifyUser = (token: string | undefined) => Promise<string | null> | string | null;
@@ -71,6 +73,7 @@ type VerifyUser = (token: string | undefined) => Promise<string | null> | string
 export class RelayHub {
   private readonly peers = new Map<string, Set<Peer>>();
   private readonly pending = new Map<string, Pending>();
+  private readonly asking = new Map<string, Asking>();
   private consent?: ConsentHandlers;
 
   constructor(private readonly timeoutMs: number) {}
@@ -135,6 +138,15 @@ export class RelayHub {
         this.consent?.revoke(user, String(msg.app));
         peer.ws.send(JSON.stringify({ type: "consent-state", apps: this.consent?.state(user) }));
         return;
+      // Per-request approvals, like consent, only ever come from the person's own browser.
+      case "approve-decision": {
+        const a = this.asking.get(String(msg.id));
+        if (!a || a.user !== user) return;
+        const d: Record<string, boolean> = {};
+        for (const n of a.apps) d[n] = msg.apps?.[n] === true;
+        this.finishAsk(String(msg.id), d);
+        return;
+      }
       case "consent-list":
         peer.ws.send(JSON.stringify({ type: "consent-state", apps: this.consent?.state(user) }));
         return;
@@ -159,6 +171,24 @@ export class RelayHub {
     const peers = this.live(user);
     for (const p of peers) p.ws.send(JSON.stringify({ type: "consent-request", apps }));
     return peers.length > 0;
+  }
+
+  /** Ask the person (in their open tab) to approve one request. Resolves with each app's answer; missing = no answer. */
+  askApproval(user: string, ask: ApprovalAsk, timeoutMs: number): Promise<Record<string, boolean>> {
+    const id = randomUUID();
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => this.finishAsk(id, {}), timeoutMs);
+      this.asking.set(id, { user, apps: new Set(ask.apps.map((a) => a.name)), resolve, timer });
+      if (!this.notify(user, { type: "approve-request", id, ...ask })) this.finishAsk(id, {});
+    });
+  }
+  private finishAsk(id: string, d: Record<string, boolean>) {
+    const a = this.asking.get(id);
+    if (!a) return;
+    this.asking.delete(id);
+    clearTimeout(a.timer);
+    this.notify(a.user, { type: "approve-done", id }); // close the prompt in every tab
+    a.resolve(d);
   }
 
   dispatch(user: string, request: RelayRequest): Promise<RelayResponse> {

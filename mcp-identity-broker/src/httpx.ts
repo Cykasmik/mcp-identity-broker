@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import { rootCertificates } from "node:tls";
 import { Agent, type Dispatcher, ProxyAgent, fetch as ufetch } from "undici";
 import type { AppConfig } from "./config.js";
@@ -9,18 +9,60 @@ import type { AppConfig } from "./config.js";
  * broker's workload identity, and a cookie jar that survives redirects (login flows set cookies
  * on the 302, which a following fetch throws away).
  */
-const dispatchers = new Map<string, Dispatcher>();
+type Tls = NonNullable<AppConfig["tls"]>;
+const dispatchers = new Map<string, { key: string; d: Dispatcher }>();
 let extraCa: string | undefined;
 try { extraCa = process.env.NODE_EXTRA_CA_CERTS ? readFileSync(process.env.NODE_EXTRA_CA_CERTS, "utf8") : undefined; } catch { extraCa = undefined; }
 
+const mtime = (f?: string) => { try { return f ? statSync(f).mtimeMs : 0; } catch { return -1; } };
+
+// ---- certificate revocation lists ----------------------------------------------------------------
+const crls = new Map<string, { pem: string; next: number }>();
+const CRL_REFRESH_MS = 15 * 60_000; // CAs publish more often than they promise in nextUpdate; recheck every 15 min
+const toPem = (b: Buffer) => b.toString("latin1").includes("-----BEGIN X509 CRL-----") ? b.toString("latin1")
+  : `-----BEGIN X509 CRL-----\n${b.toString("base64").replace(/(.{64})/g, "$1\n")}\n-----END X509 CRL-----\n`;
+
+/** Fetch (or refresh) the CRLs an app's TLS settings name. Fails closed: no CRL, no connection. */
+export async function ensureCrls(app: Pick<AppConfig, "name" | "tls">): Promise<void> {
+  for (const u of app.tls?.crlUrls ?? []) {
+    const hit = crls.get(u);
+    if (hit && hit.next > Date.now()) continue;
+    try {
+      const r = await ufetch(u, { signal: AbortSignal.timeout(10_000) });
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      const pem = toPem(Buffer.from(await r.arrayBuffer()));
+      crls.set(u, { pem, next: Date.now() + CRL_REFRESH_MS });
+      console.log(JSON.stringify({ at: new Date().toISOString(), event: "crl-fetched", app: app.name, url: u }));
+    } catch (e) {
+      if (!hit) throw Object.assign(new Error(`couldn't fetch the revocation list ${u} (${(e as Error).message})`), { cause: { code: "CRL_UNAVAILABLE" } });
+      // Keep using the last good CRL a little longer rather than failing every call.
+      crls.set(u, { pem: hit.pem, next: Date.now() + 60_000 });
+    }
+  }
+}
+function crlList(t: Tls): string[] {
+  const out: string[] = [];
+  for (const f of t.crlFiles ?? []) out.push(toPem(readFileSync(f)));
+  for (const u of t.crlUrls ?? []) { const c = crls.get(u); if (c) out.push(c.pem); }
+  return out;
+}
+
+/**
+ * The undici dispatcher for an app's direct calls: proxy, client certificate (re-read when the
+ * files change, so SPIFFE / cert-manager rotation needs no restart), per-app CA and CRLs.
+ */
 export function dispatcherFor(app: Pick<AppConfig, "name" | "proxy" | "tls">): Dispatcher | undefined {
   if (!app.proxy && !app.tls) return undefined;
+  const t = app.tls;
+  const key = t ? [mtime(t.certFile), mtime(t.keyFile), mtime(t.caFile), ...(t.crlFiles ?? []).map(mtime), ...(t.crlUrls ?? []).map((u) => crls.get(u)?.pem.length ?? 0)].join(":") : "";
   const hit = dispatchers.get(app.name);
-  if (hit) return hit;
-  const { tls: ct } = app;
+  if (hit && hit.key === key) return hit.d;
+  const ca = t?.caFile ? readFileSync(t.caFile, "utf8") : extraCa ? [extraCa, ...rootCertificates] : undefined; // passing `ca` replaces the defaults
+  const crl = t ? crlList(t) : [];
   const tlsOpts = {
-    ...(ct ? { cert: readFileSync(ct.certFile, "utf8"), key: readFileSync(ct.keyFile, "utf8") } : {}),
-    ...(extraCa ? { ca: [extraCa, ...rootCertificates] } : {}), // passing `ca` replaces the defaults
+    ...(t?.certFile && t.keyFile ? { cert: readFileSync(t.certFile, "utf8"), key: readFileSync(t.keyFile, "utf8") } : {}),
+    ...(ca ? { ca } : {}),
+    ...(crl.length ? { crl } : {}),
   };
   let d: Dispatcher;
   if (app.proxy) {
@@ -32,7 +74,12 @@ export function dispatcherFor(app: Pick<AppConfig, "name" | "proxy" | "tls">): D
       requestTls: tlsOpts,
     });
   } else d = new Agent({ connect: tlsOpts });
-  dispatchers.set(app.name, d);
+  if (hit) {
+    // Let in-flight requests on the old certificate finish.
+    setTimeout(() => void hit.d.close().catch(() => undefined), 30_000).unref();
+    console.log(JSON.stringify({ at: new Date().toISOString(), event: "tls-reloaded", app: app.name }));
+  }
+  dispatchers.set(app.name, { key, d });
   return d;
 }
 
@@ -66,6 +113,7 @@ export interface HttpResult { res: Response; finalUrl: string }
  * hand (max 10) so cookies set along the way are kept, and a 303/302-after-POST turned into GET.
  */
 export async function request(app: Pick<AppConfig, "name" | "proxy" | "tls">, url: string, init: { method: string; headers: Record<string, string>; body?: string; signal?: AbortSignal }, jar?: CookieJar): Promise<HttpResult> {
+  await ensureCrls(app);
   const dispatcher = dispatcherFor(app);
   let method = init.method, body = init.body, cur = url;
   const headers = { ...init.headers };
@@ -92,6 +140,9 @@ export async function request(app: Pick<AppConfig, "name" | "proxy" | "tls">, ur
 
 /** A fetch function bound to an app's dispatcher, for libraries that accept one (openid-client). */
 export function fetchFor(app: Pick<AppConfig, "name" | "proxy" | "tls">): typeof fetch {
-  const dispatcher = dispatcherFor(app);
-  return ((input: any, init?: any) => ufetch(input, { ...(init ?? {}), ...(dispatcher ? { dispatcher } : {}) })) as unknown as typeof fetch;
+  return (async (input: any, init?: any) => {
+    await ensureCrls(app);
+    const dispatcher = dispatcherFor(app); // per call: picks up rotated certificates
+    return ufetch(input, { ...(init ?? {}), ...(dispatcher ? { dispatcher } : {}) });
+  }) as unknown as typeof fetch;
 }

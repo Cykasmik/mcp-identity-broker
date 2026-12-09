@@ -18,7 +18,7 @@
 (function () {
   "use strict";
   if (window.__mcpBrokerAgent) return;
-  const VERSION = "2.1.0";
+  const VERSION = "2.2.0";
   const script = document.currentScript;
   const BROKER_WS = window.__BROKER_WS__ || (script && script.dataset.broker) || "";
   // Connect links are only ever opened on the broker's own origin.
@@ -58,6 +58,9 @@
       else if (msg.type === "consent-request") showConsent(msg.apps);
       else if (msg.type === "consent-state") { lastConsentState = msg.apps || []; renderPanel(); }
       else if (msg.type === "connect-request") showConnect(msg.apps || []);
+      else if (msg.type === "approve-request") showApproval(msg);
+      else if (msg.type === "approve-done") closeApproval(msg.id);
+      else if (msg.type === "approve-phone") showPhoneNotice(msg);
       else if (msg.type === "connected") { markConnected(String(msg.app || "")); send({ type: "consent-list" }); }
     };
     ws.onclose = (ev) => { ws = null; if (ev.code === 4401) backoff = Math.max(backoff, 5000); retry(); };
@@ -209,7 +212,8 @@
       .toast{position:fixed;right:14px;bottom:52px;z-index:2147483645;background:#fff;color:#1b1f27;border:1px solid #d5d9e0;border-radius:12px;box-shadow:0 8px 30px rgba(0,0,0,.14);width:min(360px,92vw);padding:14px 14px 10px;font:13.5px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif}
       .toast h3{font-size:14.5px;margin:0 0 6px}.toast li{align-items:center}.toast .why{color:#6b7280;font-size:12px}
       .ok{color:#14632b;font-weight:600}
-    </style><div class="pill" part="pill" title="Connected systems">Connectors</div><div id="slot"></div><div id="toast"></div>`;
+      .code{font:600 15px ui-monospace,monospace;letter-spacing:2px;color:#1b1f27}
+    </style><div class="pill" part="pill" title="Connected systems">Connectors</div><div id="slot"></div><div id="approve"></div><div id="toast"></div>`;
     root.querySelector(".pill").addEventListener("click", openPanel);
     return root;
   }
@@ -254,18 +258,75 @@
     card.addEventListener("keydown", (e) => { if (e.key === "Escape") slot.innerHTML = ""; });
   }
 
+  // ---- per-request approval: "Allow the assistant to search X for 'Q3 sales'?" ---------------------
+  let approvalId = null;
+  function showApproval(m) {
+    if (!m || !Array.isArray(m.apps) || !m.apps.length) return;
+    const r = ensureRoot();
+    const slot = r.getElementById("approve");
+    slot.innerHTML = "";
+    approvalId = String(m.id);
+    const scrim = el("div", "scrim");
+    const card = el("div", "card approve");
+    card.setAttribute("role", "alertdialog");
+    card.setAttribute("aria-modal", "true");
+    card.append(el("h2", "", `${m.agent ? m.agent : "The assistant"} wants to ${m.action}`),
+      el("p", "", "As you, read-only, just this once. Approve only if you asked for this."),
+      el("p", "code", `Code ${m.code}`));
+    const list = el("ul");
+    for (const a of m.apps) {
+      const li = el("li");
+      const cb = document.createElement("input");
+      cb.type = "checkbox"; cb.checked = true; cb.value = a.name; cb.setAttribute("aria-label", a.title);
+      li.append(cb, el("div", "t", a.title));
+      list.append(li);
+    }
+    const deny = el("button", "deny", "Deny");
+    const allow = el("button", "primary", "Approve");
+    const row = el("div", "row");
+    row.append(deny, allow);
+    card.append(list, row);
+    scrim.append(card);
+    slot.append(scrim);
+    allow.focus();
+    const id = approvalId;
+    const done = (ok) => {
+      const apps = {};
+      for (const cb of list.querySelectorAll("input")) apps[cb.value] = ok && cb.checked;
+      send({ type: "approve-decision", id, apps });
+      slot.innerHTML = "";
+    };
+    allow.addEventListener("click", () => done(true));
+    deny.addEventListener("click", () => done(false));
+  }
+  function closeApproval(id) {
+    if (approvalId !== String(id)) return;
+    approvalId = null;
+    const s = ensureRoot().getElementById("approve");
+    if (s) s.innerHTML = "";
+  }
+  function showPhoneNotice(m) {
+    const t = ensureRoot().getElementById("toast");
+    const card = el("div", "toast phone");
+    card.style.bottom = "auto"; card.style.top = "14px";
+    card.setAttribute("role", "status");
+    card.append(el("h3", "", "Check your phone"), el("p", "", `Approve "${m.action}" in ${(m.apps || []).join(", ")}. It should show code ${m.code}.`));
+    t.append(card);
+    setTimeout(() => card.remove(), 60000);
+  }
+
   // ---- connect cards: sign in to an app once (OAuth), or save your own password for it ------------
   const connectRows = new Map(); // app name -> li
   function showConnect(apps) {
     const safe = apps.filter((a) => typeof a.url === "string" && BROKER_ORIGIN && a.url.startsWith(BROKER_ORIGIN + "/"));
     if (!safe.length) return;
     const t = ensureRoot().getElementById("toast");
-    let card = t.querySelector(".toast");
+    let card = t.querySelector(".toast.connect");
     if (!card) {
-      card = el("div", "toast");
+      card = el("div", "toast connect");
       card.setAttribute("role", "status");
       const close = el("button", "", "Dismiss");
-      close.addEventListener("click", () => { t.innerHTML = ""; connectRows.clear(); });
+      close.addEventListener("click", () => { card.remove(); connectRows.clear(); });
       const row = el("div", "row"); row.append(close);
       card.append(el("h3", "", "Sign in to finish your request"), el("ul"), row);
       t.append(card);

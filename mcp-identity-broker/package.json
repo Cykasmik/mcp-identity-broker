@@ -1,6 +1,6 @@
 {
   "name": "mcp-identity-broker",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Per-user identity broker exposing legacy apps to LibreChat over MCP. Each user is acted-as via their own credential, never a shared service account.",
   "type": "module",
   "scripts": {
@@ -12,6 +12,7 @@
     "@modelcontextprotocol/sdk": "^1.12.0",
     "express": "^4.19.2",
     "fast-xml-parser": "^5.12.1",
+    "jose": "^6.0.0",
     "node-html-parser": "^9.0.17",
     "openid-client": "^6.8.1",
     "undici": "^7.16.0",

@@ -3,7 +3,7 @@ import type { AppConfig, BrokerConfig } from "./config.js";
 import type { ConsentStore } from "./consent.js";
 import { BrokerError, type ErrorKind } from "./errors.js";
 import type { Hit, Item } from "./map.js";
-import type { OAuthManager } from "./oauth.js";
+import { approvalCode, type OAuthManager } from "./oauth.js";
 import type { PasswordManager } from "./password.js";
 import { INTERACTIVE_MS, type RelayHub } from "./relay/hub.js";
 
@@ -28,8 +28,10 @@ export class Pipeline {
     const targets = this.apps.filter((a) => a.search && (!only?.length || only.includes(a.name)));
     const unknown = only?.filter((n) => !this.config.apps[n]) ?? [];
     const problems: SourceProblem[] = unknown.map((n) => ({ source: n, kind: "config", message: `No connector called '${n}'.` }));
-    const { allowed, blocked } = this.gate(ctx.user, targets);
+    const { allowed: gated, blocked } = this.gate(ctx, targets);
     problems.push(...blocked);
+    const { ok: allowed, problems: unapproved } = await this.approve(ctx, gated, `search for "${query.slice(0, 60)}"`);
+    problems.push(...unapproved);
 
     const settled = await Promise.allSettled(allowed.map((a) => deadline(a, this.adapter.search(ctx, a, query))));
     const hits: SourceHit[] = [];
@@ -49,8 +51,10 @@ export class Pipeline {
   async fetch(ctx: CallContext, source: string, id: string): Promise<Item & { id: string; source: string; notes: string[] }> {
     const app = this.config.apps[source];
     if (!app) throw new BrokerError("config", `No connector called '${source}'. Known: ${Object.keys(this.config.apps).join(", ")}.`);
-    const { blocked } = this.gate(ctx.user, [app]);
+    const { blocked } = this.gate(ctx, [app]);
     if (blocked.length) throw new BrokerError(blocked[0].kind, blocked[0].message, source);
+    const { problems: unapproved } = await this.approve(ctx, [app], `read "${id.slice(0, 60)}"`);
+    if (unapproved.length) throw new BrokerError(unapproved[0].kind, unapproved[0].message, source);
     try {
       const r = await deadline(app, this.adapter.fetch(ctx, app, id));
       log(ctx.user, "fetch", { app: source, ok: true });
@@ -104,7 +108,7 @@ export class Pipeline {
   }
 
   /** What the person has connected, for the connectors tool. */
-  connectors(user: string) {
+  connectors(user: string, agent?: string) {
     return {
       browserConnected: this.hub.isOnline(user),
       extension: this.hub.hasExtension(user),
@@ -113,6 +117,8 @@ export class Pipeline {
         signIn: signIn(a), connection: this.connection(user, a),
         consent: this.config.consent.required ? this.consent.check(user, a.name) : "not required",
         canSearch: !!a.search,
+        approval: a.approval?.per === "request" ? `each request (${a.approval.via})` : "once per connector",
+        agentAllowed: this.agentAllows(agent, a),
       })),
     };
   }
@@ -126,12 +132,28 @@ export class Pipeline {
     return { shown, apps: apps.map((a) => a.name) };
   }
 
-  private gate(user: string, apps: AppConfig[]) {
-    if (!this.config.consent.required) return { allowed: apps, blocked: [] as SourceProblem[] };
+  /** May this agent use this app at all? (The person's own rights are the app's business.) */
+  agentAllows(agent: string | undefined, app: AppConfig): boolean {
+    const ag = this.config.agents;
+    if (!ag) return true;
+    const list = ag.list[agent ?? ag.default]?.apps ?? [];
+    return list.includes("*") || list.includes(app.name);
+  }
+
+  private gate(ctx: { user: string; agent?: string }, apps: AppConfig[]) {
+    const user = ctx.user;
+    const blocked: SourceProblem[] = [];
+    // The agent's own allowlist first: a call goes ahead only if the person AND the agent may use the app.
+    const agentOk = apps.filter((a) => {
+      if (this.agentAllows(ctx.agent, a)) return true;
+      const t = this.config.agents!.list[ctx.agent ?? this.config.agents!.default]?.title ?? ctx.agent;
+      blocked.push({ source: a.name, kind: "denied", message: `This assistant (${t}) isn't allowed to use ${a.title ?? a.name}, even though you are. An administrator decides which agents can use which systems.` });
+      return false;
+    });
+    if (!this.config.consent.required) return { allowed: agentOk, blocked };
     const allowed: AppConfig[] = [];
     const ask: AppConfig[] = [];
-    const blocked: SourceProblem[] = [];
-    for (const a of apps) {
+    for (const a of agentOk) {
       const s = this.consent.check(user, a.name);
       if (s === "allowed") allowed.push(a);
       else if (s === "denied") blocked.push({ source: a.name, kind: "consent_required", message: `You declined access to ${a.title ?? a.name}. You can change that from the connectors panel in LibreChat.` });
@@ -148,6 +170,65 @@ export class Pipeline {
         });
     }
     return { allowed, blocked };
+  }
+
+  /**
+   * Per-request approval: apps set to `approval: { per: request }` need the person to say yes to
+   * THIS call, in their LibreChat tab or (CIBA) on their phone. Both show the same short code.
+   * Nothing the model sends can approve; only the person's own browser or phone.
+   */
+  private async approve(ctx: CallContext, apps: AppConfig[], action: string): Promise<{ ok: AppConfig[]; problems: SourceProblem[] }> {
+    const need = apps.filter((a) => a.approval?.per === "request");
+    if (!need.length) return { ok: apps, problems: [] };
+    const ok = apps.filter((a) => !need.includes(a));
+    const problems: SourceProblem[] = [];
+    const online = this.hub.isOnline(ctx.user);
+    const browser = need.filter((a) => a.approval!.via === "browser" || (a.approval!.via === "browser-then-ciba" && online));
+    const phone = need.filter((a) => !browser.includes(a));
+    const code = approvalCode();
+    const agentTitle = this.config.agents ? this.config.agents.list[ctx.agent ?? this.config.agents.default]?.title ?? ctx.agent ?? this.config.agents.default : undefined;
+    const names = (xs: AppConfig[]) => xs.map((a) => a.title ?? a.name).join(", ");
+    const waitSec = Math.max(...need.map((a) => a.approval!.timeoutSec));
+
+    const viaBrowser = (async () => {
+      if (!browser.length) return;
+      if (!online) {
+        for (const a of browser) problems.push({ source: a.name, kind: "consent_required", message: `${a.title ?? a.name} needs you to approve each request in LibreChat, and your LibreChat tab isn't connected. Open it, then ask again.` });
+        return;
+      }
+      const d = await this.hub.askApproval(ctx.user, {
+        code, action, agent: agentTitle, apps: browser.map((a) => ({ name: a.name, title: a.title ?? a.name })),
+      }, waitSec * 1000);
+      log(ctx.user, "approval", { via: "browser", code, decisions: d });
+      for (const a of browser) {
+        if (d[a.name] === true) ok.push(a);
+        else problems.push({ source: a.name, kind: d[a.name] === false ? "denied" : "consent_required",
+          message: d[a.name] === false ? `You declined this request to ${a.title ?? a.name}.` : `This request to ${a.title ?? a.name} wasn't approved in time (approval code ${code}). Ask again when you're ready to approve it.` });
+      }
+    })();
+
+    const viaPhone = (async () => {
+      if (!phone.length) return;
+      const ap = this.config.approver && this.config.apps[this.config.approver.app];
+      if (!ap || !this.oauth) {
+        for (const a of phone) problems.push({ source: a.name, kind: "config", message: `${a.title ?? a.name} needs approval on your phone, but no approver (CIBA) is configured.` });
+        return;
+      }
+      this.hub.notify(ctx.user, { type: "approve-phone", code, action, apps: phone.map((a) => a.title ?? a.name) });
+      const binding = `${code}: ${agentTitle ? `${agentTitle} wants to ` : ""}${action} in ${names(phone)}`.slice(0, 120);
+      try {
+        await this.oauth.ciba(ctx.user, ap, { scope: "openid email", binding, waitSec, loginHint: this.config.approver!.loginHint === "sub" ? undefined : ctx.user });
+        ok.push(...phone);
+        log(ctx.user, "approved", { via: "ciba", apps: phone.map((a) => a.name), code });
+      } catch (e) {
+        const declined = e instanceof BrokerError && !!e.detail?.declined;
+        for (const a of phone) problems.push({ source: a.name, kind: declined ? "denied" : "consent_required",
+          message: declined ? `You declined this request to ${a.title ?? a.name} on your phone.` : `${a.title ?? a.name}: ${(e as Error).message}` });
+      }
+    })();
+
+    await Promise.all([viaBrowser, viaPhone]);
+    return { ok, problems };
   }
 }
 

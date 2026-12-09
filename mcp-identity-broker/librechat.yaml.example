@@ -4,6 +4,12 @@
 #   takes the user's identity from it. Requires OPENID_REUSE_TOKENS=true in LibreChat's .env,
 #   and LibreChat v0.8.8 or later (v0.8.7 does not forward it on tool calls).
 # - X-User-Id is informational only; the broker does not trust it.
+# - X-Agent-Id names the AI agent acting for the person (see agents: in apps.yaml). Set it here,
+#   per MCP server entry, never from the model. A second entry with another X-Agent-Id gives a
+#   second agent its own app allowlist through the same broker.
+# - With BROKER_RESOURCE set on the broker, the token must name the broker in its audience and
+#   carry the required scope (e.g. an optional "mcp-tools" client scope with an audience mapper
+#   for https://broker.internal.example.com/mcp in Keycloak, requested at LibreChat sign-in).
 # - CONFLUENCE_PAT is a per-user variable: each user pastes their own Confluence
 #   Personal Access Token once. customUserVars keeps it per-user and excludes
 #   this server from app-level (shared) connections, so a user's PAT is always
@@ -16,6 +22,7 @@ mcpServers:
     headers:
       Authorization: "Bearer {{LIBRECHAT_OPENID_ACCESS_TOKEN}}"
       X-User-Id: "{{LIBRECHAT_USER_ID}}"
+      X-Agent-Id: assistant
       X-Confluence-PAT: "{{CONFLUENCE_PAT}}"
     customUserVars:
       CONFLUENCE_PAT:
@@ -24,6 +31,15 @@ mcpServers:
         sensitive: true
     serverInstructions: true
     timeout: 120000   # room for a person to finish an MFA prompt the broker extension shows them
+
+  # A second agent with narrower access, through the same broker:
+  # research-broker:
+  #   type: streamable-http
+  #   url: https://broker.internal.example.com/mcp
+  #   headers:
+  #     Authorization: "Bearer {{LIBRECHAT_OPENID_ACCESS_TOKEN}}"
+  #     X-Agent-Id: research
+  #   timeout: 120000
 
 # The relay agent must also be loaded on the LibreChat page (see README "Putting the relay
 # agent in LibreChat"): <script src="https://broker.internal.example.com/agent/relay-agent.js"

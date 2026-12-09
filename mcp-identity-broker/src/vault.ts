@@ -1,6 +1,7 @@
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:crypto";
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
+import { vault as kmsClient } from "./keys.js";
 
 /**
  * Per-person secrets the broker must keep between calls: OAuth refresh tokens and DPoP keys,
@@ -8,21 +9,56 @@ import { dirname } from "node:path";
  * BROKER_VAULT_KEY (any string; it is hashed to 32 bytes), and the record's owner and app are
  * bound in as associated data, so a record copied to another person's slot won't open.
  *
- * Without BROKER_VAULT_KEY the broker still works, with a random key held only in memory: people
- * then reconnect after every restart. That is logged once at startup.
+ * With BROKER_VAULT_KMS=vault-transit:<key> the data key is random and only ever stored wrapped by
+ * the KMS (envelope encryption, as with AWS/Azure/GCP KMS or an HSM behind Vault): the file and
+ * its key file together are useless without the KMS. The wrapped key is re-wrapped under the
+ * KMS key's latest version at every start, so rotating the KMS key needs nothing else.
+ *
+ * Without either the broker still works, with a random key held only in memory: people then
+ * reconnect after every restart. That is logged once at startup.
  */
 type Sealed = { iv: string; tag: string; ct: string; at: string };
 
 export class Vault {
   private data: Record<string, Record<string, Sealed>> = {};
-  private readonly key: Buffer;
+  private key: Buffer;
   readonly persistent: boolean;
+  readonly ready: Promise<void>;
+  keySource: "env" | "kms" | "memory";
 
-  constructor(private readonly file: string, secret = process.env.BROKER_VAULT_KEY) {
-    this.persistent = !!secret;
-    this.key = secret ? createHash("sha256").update(`mcp-identity-broker vault\0${secret}`).digest() : randomBytes(32);
-    if (!secret) console.warn(JSON.stringify({ at: new Date().toISOString(), event: "vault-ephemeral", message: "BROKER_VAULT_KEY is not set: connections are kept in memory only and are lost on restart" }));
+  constructor(private readonly file: string, secret = process.env.BROKER_VAULT_KEY, kms = process.env.BROKER_VAULT_KMS) {
+    this.persistent = !!(secret || kms);
+    this.keySource = kms ? "kms" : secret ? "env" : "memory";
+    this.key = secret && !kms ? createHash("sha256").update(`mcp-identity-broker vault\0${secret}`).digest() : randomBytes(32);
+    if (!this.persistent) console.warn(JSON.stringify({ at: new Date().toISOString(), event: "vault-ephemeral", message: "BROKER_VAULT_KEY / BROKER_VAULT_KMS not set: connections are kept in memory only and are lost on restart" }));
+    this.ready = kms ? this.unwrap(kms) : Promise.resolve();
     if (this.persistent) try { this.data = JSON.parse(readFileSync(file, "utf8")); } catch { this.data = {}; }
+  }
+
+  /** Envelope encryption: fetch (or create) the data key, wrapped by the KMS. */
+  private async unwrap(kms: string): Promise<void> {
+    const m = /^vault-transit:(.+)$/.exec(kms);
+    if (!m) throw new Error(`BROKER_VAULT_KMS must be vault-transit:<key>, got ${kms}`);
+    const kmsKey = m[1], dekFile = `${this.file}.dek`;
+    let wrapped: string | undefined;
+    try { wrapped = JSON.parse(readFileSync(dekFile, "utf8")).wrapped; } catch { wrapped = undefined; }
+    const k = kmsClient();
+    if (wrapped) {
+      const d = await k.call<{ plaintext: string }>("POST", `decrypt/${kmsKey}`, { ciphertext: wrapped });
+      this.key = Buffer.from(d.plaintext, "base64");
+      const r = await k.call<{ ciphertext: string }>("POST", `rewrap/${kmsKey}`, { ciphertext: wrapped }).catch(() => undefined);
+      if (r && r.ciphertext !== wrapped) { this.writeDek(dekFile, kms, r.ciphertext); log("vault-dek-rewrapped", { kms }); }
+    } else {
+      const e = await k.call<{ ciphertext: string }>("POST", `encrypt/${kmsKey}`, { plaintext: this.key.toString("base64") });
+      this.writeDek(dekFile, kms, e.ciphertext);
+      log("vault-dek-created", { kms });
+    }
+    log("vault-kms", { kms, version: /^vault:v(\d+):/.exec(JSON.parse(readFileSync(dekFile, "utf8")).wrapped)?.[1] });
+  }
+  private writeDek(f: string, kms: string, wrapped: string) {
+    mkdirSync(dirname(f), { recursive: true });
+    writeFileSync(`${f}.tmp`, JSON.stringify({ kms, wrapped, at: new Date().toISOString() }), { mode: 0o600 });
+    renameSync(`${f}.tmp`, f);
   }
 
   get<T>(user: string, slot: string): T | undefined {
@@ -63,3 +99,5 @@ export class Vault {
     renameSync(tmp, this.file);
   }
 }
+
+const log = (event: string, extra: Record<string, unknown>) => console.log(JSON.stringify({ at: new Date().toISOString(), event, ...extra }));

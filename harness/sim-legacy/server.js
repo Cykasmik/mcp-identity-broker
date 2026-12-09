@@ -1,7 +1,12 @@
 // SIMULATED legacy password-era apps (test doubles). ROLE picks what this container serves:
 //   apps     basic / digest / formlogin / handshake on :443 (by Host)
 //   proxied  an app reachable only from the DMZ network
-//   proxy    an HTTP forward proxy (CONNECT) on :3128 that requires Proxy-Authorization
+//   proxy    an HTTP forward proxy (CONNECT) on :3128 that requires Proxy-Authorization; with PARENT
+//            set it chains every tunnel through that upstream proxy (multi-hop corporate proxies)
+//   chained  an app reachable only from the second DMZ network (behind both proxies)
+// apps also serves oldauth: a 2012-era OAuth 2.0 server + API (no discovery, client_secret_post
+// only, PKCE "plain" only, form-encoded token answers, errors with HTTP 200, opaque 15 s tokens,
+// non-rotating refresh tokens, the password grant, and an identity API instead of OpenID Connect).
 // Every password, key and token here is a fake lab value.
 const https = require("node:https"), http = require("node:http"), net = require("node:net"), fs = require("node:fs"), crypto = require("node:crypto");
 const ROLE = process.env.ROLE || "apps";
@@ -68,7 +73,8 @@ async function apps(req, res) {
   const u = new URL(req.url, `https://${host}`);
   const app = host.split(".")[0];
   log({ host, method: req.method, path: u.pathname + u.search, auth: (req.headers.authorization || "").split(" ")[0] || undefined });
-  if (app === "basic" || app === "proxied") {
+  if (app === "oldauth") return oldauth(req, res, u);
+  if (app === "basic" || app === "proxied" || app === "chained") {
     const who = basicUser(req);
     if (!who) { res.writeHead(401, { "www-authenticate": `Basic realm="${app === "proxied" ? "DMZ" : "Legacy Basic"}"`, "content-type": "text/plain" }); return res.end("401 Unauthorized"); }
     return api(res, who, u, app);
@@ -107,9 +113,58 @@ async function apps(req, res) {
   send(res, 404, { error: "unknown host" });
 }
 
-if (ROLE === "apps" || ROLE === "proxied") https.createServer(keys, (req, res) => apps(req, res).catch((e) => send(res, 500, { error: String(e) }))).listen(443, () => log({ listening: 443 }));
+// ---- oldauth: the worst OAuth 2.0 server still in production -----------------------------------
+const OA = { client: "broker-old", secret: "old-client-secret-NOT-REAL", redirect: "https://broker.lab.test/oauth/callback" };
+const oaCodes = new Map(), oaTokens = new Map(), oaRefresh = new Map();
+const form = (res, obj) => { res.writeHead(200, { "content-type": "application/x-www-form-urlencoded" }); res.end(new URLSearchParams(obj).toString()); };
+async function oldauth(req, res, u) {
+  if (u.pathname === "/oauth/authorize") {
+    const q = u.searchParams;
+    if (q.get("client_id") !== OA.client || q.get("redirect_uri") !== OA.redirect) return html(res, 400, "<h1>Invalid client or redirect_uri</h1>");
+    if (q.get("code_challenge") && q.get("code_challenge_method") !== "plain") return html(res, 400, "<h1>error: transform algorithm not supported</h1>");
+    if (req.method === "GET")
+      return html(res, 200, `<!doctype html><html><body><h1>Old Portal sign in</h1><form method="post"><input name="username" id="username"><input type="password" name="password" id="password"><button id="signin">Sign in</button></form></body></html>`);
+    const b = new URLSearchParams(await readBody(req));
+    if (PW[b.get("username")] !== b.get("password")) return html(res, 200, "<h1>Wrong password</h1>");
+    const code = rnd();
+    oaCodes.set(code, { who: b.get("username"), challenge: q.get("code_challenge"), scope: (q.get("scope") || "read").replace(/ /g, ","), exp: Date.now() + 60000 });
+    res.writeHead(302, { location: `${OA.redirect}?code=${code}&state=${encodeURIComponent(q.get("state") || "")}` });
+    return res.end();
+  }
+  if (u.pathname === "/oauth/token" && req.method === "POST") {
+    const b = new URLSearchParams(await readBody(req));
+    log({ oldauth: "token", grant: b.get("grant_type"), basic: !!req.headers.authorization });
+    // client_secret_post only: a Basic header is "invalid_client", sent with 200 as this server always did.
+    if (req.headers.authorization || b.get("client_id") !== OA.client || b.get("client_secret") !== OA.secret) return form(res, { error: "invalid_client" });
+    let who, scope;
+    if (b.get("grant_type") === "authorization_code") {
+      const c = oaCodes.get(b.get("code")); oaCodes.delete(b.get("code"));
+      if (!c || c.exp < Date.now()) return form(res, { error: "bad_verification_code", error_description: "The code passed is incorrect or expired." });
+      if (c.challenge && c.challenge !== b.get("code_verifier")) return form(res, { error: "invalid_grant", error_description: "code_verifier mismatch" });
+      ({ who, scope } = c);
+    } else if (b.get("grant_type") === "refresh_token") {
+      const r = oaRefresh.get(b.get("refresh_token"));
+      if (!r) return form(res, { error: "invalid_grant" });
+      ({ who, scope } = r);
+    } else if (b.get("grant_type") === "password") {
+      if (PW[b.get("username")] !== b.get("password")) return form(res, { error: "invalid_grant", error_description: "Bad credentials" });
+      who = b.get("username"); scope = (b.get("scope") || "read").replace(/ /g, ",");
+    } else return form(res, { error: "unsupported_grant_type" });
+    const at = rnd(); oaTokens.set(at, { who, exp: Date.now() + 15000 });
+    let rt = b.get("refresh_token");
+    if (!rt) { rt = rnd(); oaRefresh.set(rt, { who, scope }); } // never rotated
+    return form(res, { access_token: at, token_type: "bearer", expires_in: "15", scope, refresh_token: rt });
+  }
+  const m = /^(?:Bearer|token)\s+(.+)$/i.exec(req.headers.authorization || "");
+  const t = oaTokens.get(m?.[1] || u.searchParams.get("access_token"));
+  if (!t || t.exp < Date.now()) { res.writeHead(401, { "www-authenticate": 'Bearer realm="oldauth"', "content-type": "application/json" }); return res.end('{"message":"Bad credentials"}'); }
+  if (u.pathname === "/api/user") return send(res, 200, { login: t.who, mail: `${t.who}@lab.test`, id: 4242 });
+  return api(res, t.who, u, "oldauth");
+}
+
+if (ROLE === "apps" || ROLE === "proxied" || ROLE === "chained") https.createServer(keys, (req, res) => apps(req, res).catch((e) => send(res, 500, { error: String(e) }))).listen(443, () => log({ listening: 443 }));
 if (ROLE === "proxy") {
-  const AUTH = "Basic " + Buffer.from("broker-svc:proxy-pw-NOT-SECRET").toString("base64");
+  const AUTH = "Basic " + Buffer.from(process.env.PROXY_AUTH || "broker-svc:proxy-pw-NOT-SECRET").toString("base64");
   const deny = (sock) => sock.end('HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm="corp-proxy"\r\nContent-Length: 0\r\n\r\n');
   const srv = http.createServer((req, res) => {
     // Plain-http forwarding is not offered: everything internal is TLS.
@@ -120,7 +175,30 @@ if (ROLE === "proxy") {
     log({ connect: req.url, ok });
     if (!ok) return deny(sock);
     const [h, p] = req.url.split(":");
-    const up = net.connect(Number(p) || 443, h, () => { sock.write("HTTP/1.1 200 Connection Established\r\n\r\n"); up.write(head); up.pipe(sock); sock.pipe(up); });
+    const splice = (up) => { sock.write("HTTP/1.1 200 Connection Established\r\n\r\n"); up.write(head); up.pipe(sock); sock.pipe(up); };
+    if (process.env.PARENT) {
+      // Chain through the parent proxy: CONNECT there, with this proxy's own credentials for it.
+      const parent = new URL(process.env.PARENT);
+      const up = net.connect(Number(parent.port) || 3128, parent.hostname, () => {
+        up.write(`CONNECT ${req.url} HTTP/1.1\r\nHost: ${req.url}\r\nProxy-Authorization: Basic ${Buffer.from(process.env.PARENT_AUTH || "").toString("base64")}\r\nVia: 1.1 ${process.env.NAME || "proxy"}\r\n\r\n`);
+      });
+      let buf = "";
+      const onData = (d) => {
+        buf += d.toString("latin1");
+        const end = buf.indexOf("\r\n\r\n");
+        if (end < 0) return;
+        up.off("data", onData);
+        const ok2 = /^HTTP\/1\.[01] 200/.test(buf);
+        log({ chained: req.url, via: process.env.PARENT, upstream: buf.split("\r\n")[0] });
+        if (!ok2) return sock.end("HTTP/1.1 502 Bad Gateway\r\n\r\n");
+        splice(up);
+      };
+      up.on("data", onData);
+      up.on("error", () => sock.end("HTTP/1.1 502 Bad Gateway\r\n\r\n"));
+      sock.on("error", () => up.destroy());
+      return;
+    }
+    const up = net.connect(Number(p) || 443, h, () => splice(up));
     up.on("error", () => sock.end("HTTP/1.1 502 Bad Gateway\r\n\r\n"));
     sock.on("error", () => up.destroy());
   });

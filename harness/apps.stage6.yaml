@@ -1,0 +1,197 @@
+# Stage 6: the agent and PKI layer. AI agent identity (RFC 8693 actor tokens, per-agent allowlists),
+# MCP authorization (RFC 9728, audience + scope), per-request approval in the browser or by phone
+# push (CIBA), the device flow, a public client, incremental scope, a 2012-era OAuth server,
+# PingAccess-style and TLS-terminating gateways, a two-hop proxy chain, a two-tier PKI with CRL and
+# OCSP, SPIFFE workload identity with rotation, and signing keys + vault key held in a KMS
+# (HashiCorp Vault Transit). All credentials here are fake lab values or env var names.
+publicUrl: https://broker.lab.test
+consent: { required: true, store: /data/grants.json }
+agents:
+  header: X-Agent-Id
+  default: assistant
+  signingKey: vault-transit:broker-signer
+  list:
+    assistant: { title: LibreChat assistant, apps: ["*"] }
+    research: { title: Research agent, apps: [ping-actor, pa-ledger] }
+approver: { app: ping-ciba }
+
+apps:
+  # ---- agent identity: the app sees "alice, via agent X" and grants the intersection -------------
+  ping-actor:
+    title: Agent API (token exchange + actor token)
+    strategy: oauth
+    baseUrl: https://api.internal.test:9443/agent
+    oauth:
+      issuer: https://ping.internal.test:9031
+      clientId: broker-agent
+      clientAuth: private_key_jwt
+      signingKey: vault-transit:broker-signer
+      scope: agent.read
+      interactive: false
+      exchange: { style: rfc8693, resource: https://api.internal.test/agent, actor: true, fallback: false }
+    search: { path: "/search?q={query}", response: { list: results } }
+    fetch: { path: "/item/{id}", response: { title: title, content: body } }
+
+  # ---- authorization code + PKCE, scope by scope ----------------------------------------------------
+  ping-scoped:
+    title: Agent API (sign in once, more scope when needed)
+    strategy: oauth
+    baseUrl: https://api.internal.test:9443/agent
+    oauth:
+      issuer: https://ping.internal.test:9031
+      clientId: broker-agent
+      clientAuth: private_key_jwt
+      signingKey: vault-transit:broker-signer
+      scope: openid email offline_access agent.read
+      resource: https://api.internal.test/agent
+    search: { path: "/search?q={query}", response: { list: results } }
+    fetch: { path: "/item/{id}", response: { title: title, content: body } }
+
+  ping-public:
+    title: Agent API (public client, PKCE + DPoP only)
+    strategy: oauth
+    baseUrl: https://api.internal.test:9443/agent
+    oauth:
+      issuer: https://ping.internal.test:9031
+      clientId: broker-public
+      clientAuth: none
+      scope: openid email offline_access agent.read
+      resource: https://api.internal.test/agent
+    search: { path: "/search?q={query}", response: { list: results } }
+    fetch: { path: "/item/{id}" }
+
+  ping-device:
+    title: Agent API (device code sign-in)
+    strategy: oauth
+    baseUrl: https://api.internal.test:9443/agent
+    oauth:
+      issuer: https://ping.internal.test:9031
+      clientId: broker-agent
+      clientAuth: private_key_jwt
+      signingKey: vault-transit:broker-signer
+      flow: device
+      scope: openid email offline_access agent.read
+      resource: https://api.internal.test/agent
+    search: { path: "/search?q={query}", response: { list: results } }
+    fetch: { path: "/item/{id}" }
+
+  ping-ciba:
+    title: Agent API (sign-in pushed to your phone)
+    strategy: oauth
+    baseUrl: https://api.internal.test:9443/agent
+    oauth:
+      issuer: https://ping.internal.test:9031
+      clientId: broker-agent
+      clientAuth: private_key_jwt
+      signingKey: vault-transit:broker-signer
+      ciba: prefer
+      scope: openid email offline_access agent.read
+      resource: https://api.internal.test/agent
+    search: { path: "/search?q={query}", response: { list: results } }
+    fetch: { path: "/item/{id}" }
+
+  # ---- workload identity: SPIFFE X.509-SVID from the issuing CA, rotated on disk -------------------
+  ping-svid:
+    title: Workload API (SPIFFE ID, certificate-bound)
+    strategy: oauth
+    baseUrl: https://api.internal.test:9443/svid
+    tls: { certFile: /run/svid/svid.pem, keyFile: /run/svid/svid.key, caFile: /certs/ca.crt }
+    oauth:
+      issuer: https://ping.internal.test:9031
+      clientId: broker-spiffe
+      clientAuth: tls_client_auth
+      scope: openid email offline_access svid.read
+      resource: https://api.internal.test/svid
+    search: { path: "/search?q={query}", response: { list: results } }
+    fetch: { path: "/item/{id}" }
+
+  # ---- gateways ---------------------------------------------------------------------------------------
+  pa-ledger:
+    title: Depot ledger (behind a PingAccess-style gateway)
+    strategy: oauth
+    baseUrl: https://pa.internal.test:8443/pa
+    approval: { per: request, via: browser-then-ciba, timeoutSec: 40 }
+    tls:
+      caFile: /certs/ca.crt
+      crlUrls: [http://pki.internal.test/crl/root.crl, http://pki.internal.test/crl/int.crl]
+    oauth:
+      issuer: https://ping.internal.test:9031
+      clientId: broker-agent
+      clientAuth: private_key_jwt
+      signingKey: vault-transit:broker-signer
+      scope: gateway.read
+      dpop: never
+      interactive: false
+      exchange: { style: rfc8693, resource: https://api.internal.test/gateway, actor: true, fallback: false }
+    # A forged identity header: the gateway must strip it and inject its own.
+    search: { path: "/search?q={query}", headers: { X-PA-User: bob }, response: { list: results } }
+    fetch: { path: "/item/{id}" }
+
+  revoked-app:
+    title: Old depot app (server certificate revoked)
+    strategy: oauth
+    baseUrl: https://revoked.internal.test:8443
+    tls:
+      caFile: /certs/ca.crt
+      crlUrls: [http://pki.internal.test/crl/root.crl, http://pki.internal.test/crl/int.crl]
+    oauth:
+      issuer: https://ping.internal.test:9031
+      clientId: broker-agent
+      clientAuth: private_key_jwt
+      signingKey: vault-transit:broker-signer
+      scope: gateway.read
+      dpop: never
+      interactive: false
+      exchange: { style: rfc8693, resource: https://api.internal.test/gateway, fallback: false }
+    search: { path: "/search?q={query}", response: { list: results } }
+    fetch: { path: "/item/{id}" }
+
+  tls-ledger:
+    title: Depot ledger (TLS-terminating proxy, your certificate)
+    strategy: pki-relay
+    baseUrl: https://tlsgw.internal.test:8443/tls
+    search: { path: "/search?q={query}", response: { list: results } }
+    fetch: { path: "/item/{id}" }
+
+  # ---- the very worst OAuth: a 2012-era server --------------------------------------------------------
+  old-oauth:
+    title: Old Portal (OAuth 2.0, no OpenID Connect)
+    strategy: oauth
+    baseUrl: https://oldauth.internal.test/api
+    oauth:
+      authorizationEndpoint: https://oldauth.internal.test/oauth/authorize
+      tokenEndpoint: https://oldauth.internal.test/oauth/token
+      clientId: broker-old
+      clientAuth: client_secret_post
+      clientSecretEnv: OLD_CLIENT_SECRET
+      scope: read write
+      pkce: plain
+      identityFrom: url
+      identityUrl: https://oldauth.internal.test/api/user
+    search: { path: "/search?q={query}", response: { list: results } }
+    fetch: { path: "/items/{id}", response: { title: title, content: body } }
+
+  old-ropc:
+    title: Old Portal (password grant)
+    strategy: oauth
+    baseUrl: https://oldauth.internal.test/api
+    oauth:
+      tokenEndpoint: https://oldauth.internal.test/oauth/token
+      clientId: broker-old
+      clientAuth: client_secret_post
+      clientSecretEnv: OLD_CLIENT_SECRET
+      flow: password
+      scope: read
+      identityFrom: url
+      identityUrl: https://oldauth.internal.test/api/user
+    search: { path: "/search?q={query}", response: { list: results } }
+    fetch: { path: "/items/{id}", response: { title: title, content: body } }
+
+  # ---- two proxies in a row ------------------------------------------------------------------------------
+  chained-app:
+    title: Far DMZ app (Basic auth, through two proxies)
+    strategy: password
+    baseUrl: https://chained.internal.test
+    proxy: { url: "http://proxy-a.internal.test:3128", usernameEnv: CHAIN_PROXY_USER, passwordEnv: CHAIN_PROXY_PASS }
+    search: { path: "/api/search?q={query}", response: { list: results } }
+    fetch: { path: "/api/items/{id}", response: { title: title, content: body } }

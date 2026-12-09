@@ -95,6 +95,24 @@ const OAuth = z
     clientSecretEnv: z.string().optional(),      // env var holding the client secret (never in the file)
     privateKeyFile: z.string().optional(),       // PEM (PKCS#8) for private_key_jwt
     privateKeyKid: z.string().optional(),
+    // Or a key spec: "file:/path.pem" or "vault-transit:<key>" (KMS/HSM-held, never in broker memory).
+    // Its public key is published at /.well-known/jwks.json for servers that register a jwks_uri.
+    signingKey: z.string().optional(),
+    // How the person connects: authorization code (+PKCE) in their browser; device code (RFC 8628)
+    // when the broker's redirect URI can't be registered; or the legacy password grant, where the
+    // person types their password once on a broker page and only the refresh token is kept.
+    flow: z.enum(["code", "device", "password"]).default("code"),
+    pkce: z.enum(["auto", "S256", "plain", "off"]).default("auto"), // auto: S256 unless the server only offers plain
+    // CIBA (OpenID Client-Initiated Backchannel Authentication): push the sign-in to the person's
+    // phone instead of a link. "fallback": only when their browser isn't connected.
+    ciba: z.enum(["off", "fallback", "prefer"]).default("off"),
+    // Where to check who signed in (matchIdentity): the ID token, the userinfo endpoint, or an API
+    // URL that returns the account (plain OAuth 2.0 apps with no OpenID Connect).
+    identityFrom: z.enum(["auto", "id_token", "userinfo", "url"]).default("auto"),
+    identityUrl: z.string().url().optional(),
+    identityPath: z.string().default("email|mail|userPrincipalName|upn"),
+    // Repair non-conforming token responses (form-encoded, missing token_type, errors with 200).
+    lenient: z.boolean().default(true),
     scope: z.string().default("openid offline_access"),
     resource: z.string().optional(),             // RFC 8707 resource indicator
     audience: z.string().optional(),             // non-standard "audience" parameter some servers want
@@ -114,6 +132,9 @@ const OAuth = z
         audience: z.string().optional(),
         scope: z.string().optional(),
         fallback: z.boolean().default(true),     // if exchange is refused, fall back to the person connecting
+        // Send an actor token naming the AI agent (RFC 8693 actor_token): the app then sees
+        // "alice, via agent X" (act claim), and can grant the intersection of both.
+        actor: z.boolean().default(false),
       })
       .strict()
       .optional(),
@@ -147,7 +168,25 @@ const Proxy = z
   .strict();
 
 const ClientTls = z
-  .object({ certFile: z.string(), keyFile: z.string() })
+  .object({
+    certFile: z.string().optional(),             // PEM; may hold the chain (leaf, then intermediates). Re-read when it changes (SPIFFE/cert-manager rotation)
+    keyFile: z.string().optional(),
+    caFile: z.string().optional(),               // trust only this CA bundle for this app (private PKI)
+    // Refuse server certificates revoked in these CRLs (PEM or DER). Every CA in the chain needs
+    // one (root and intermediates). URLs are fetched, cached, and refreshed every 15 minutes.
+    crlFiles: z.array(z.string()).optional(),
+    crlUrls: z.array(z.string().url()).optional(),
+  })
+  .strict()
+  .refine((t) => !!t.certFile === !!t.keyFile, { message: "certFile and keyFile go together" });
+
+// Per-request approval: ask the person before each call, not just once per connector.
+const Approval = z
+  .object({
+    per: z.enum(["connector", "request"]).default("connector"),
+    via: z.enum(["browser", "ciba", "browser-then-ciba"]).default("browser-then-ciba"), // ciba: push to their phone
+    timeoutSec: z.number().int().min(10).max(110).default(60),
+  })
   .strict();
 
 // ---- browser relay: use the token a single-page app keeps for itself ----------------------------
@@ -182,6 +221,7 @@ const App = z
     session: Session.optional(),
     proxy: Proxy.optional(),             // direct calls go through this forward proxy
     tls: ClientTls.optional(),           // direct calls present this client certificate (workload mTLS)
+    approval: Approval.optional(),
     timeoutMs: z.number().int().min(1000).max(120000).default(15000),
     maxBytes: z.number().int().min(1024).max(50_000_000).default(5_000_000),
     maxHits: z.number().int().min(1).max(100).default(20),
@@ -195,6 +235,22 @@ const Config = z
     apps: z.record(App),
     relay: z.object({ timeoutMs: z.number().int().default(20000) }).strict().default({ timeoutMs: 20000 }),
     publicUrl: z.string().url().optional(), // where people's browsers reach the broker (OAuth callback, connect pages)
+    // AI agents acting through the broker. The agent comes from a header LibreChat sets per MCP
+    // server entry (never from the model). Each agent gets its own app allowlist (the call is
+    // allowed only if the person AND the agent may use the app), and an actor token naming it.
+    agents: z
+      .object({
+        header: z.string().default("X-Agent-Id"),
+        default: z.string().default("assistant"),
+        issuer: z.string().url().optional(),      // iss of actor tokens (default: publicUrl)
+        signingKey: z.string().optional(),        // key spec for actor tokens
+        list: z.record(z.object({ title: z.string().optional(), apps: z.array(z.string()).default(["*"]) }).strict())
+          .default({ assistant: { apps: ["*"] } }),
+      })
+      .strict()
+      .optional(),
+    // Per-request approvals pushed to the person's phone (CIBA) use this OAuth app's client.
+    approver: z.object({ app: z.string(), loginHint: z.enum(["email", "sub"]).default("email") }).strict().optional(),
     consent: z
       .object({
         required: z.boolean().default(true),
@@ -211,6 +267,7 @@ export type EndpointConfig = z.infer<typeof Endpoint>;
 export type MappingConfig = z.infer<typeof Mapping>;
 export type StepConfig = z.infer<typeof Step>;
 export type OAuthConfig = z.infer<typeof OAuth>;
+export type AgentsConfig = NonNullable<z.infer<typeof Config>["agents"]>;
 export type BrokerConfig = Omit<z.infer<typeof Config>, "apps"> & { apps: Record<string, AppConfig> };
 
 export function loadConfig(path = "apps.yaml"): BrokerConfig {
@@ -230,13 +287,19 @@ export function loadConfig(path = "apps.yaml"): BrokerConfig {
     if (app.strategy === "browser") app.strategy = "pki-relay";
     if (app.strategy === "user-token" && !app.token) throw new Error(`${path}: app '${name}' uses user-token but has no token: { from: <header> }`);
     if (app.strategy === "oauth" && !app.oauth) throw new Error(`${path}: app '${name}' uses oauth but has no oauth: block`);
-    if (app.strategy === "oauth" && !app.oauth!.issuer && !(app.oauth!.authorizationEndpoint && app.oauth!.tokenEndpoint))
-      throw new Error(`${path}: app '${name}': oauth needs an issuer (discovery) or authorizationEndpoint + tokenEndpoint`);
+    if (app.strategy === "oauth" && !app.oauth!.issuer && !(app.oauth!.tokenEndpoint && (app.oauth!.authorizationEndpoint || app.oauth!.flow !== "code")))
+      throw new Error(`${path}: app '${name}': oauth needs an issuer (discovery) or tokenEndpoint (+ authorizationEndpoint for the code flow)`);
     if (app.strategy === "password") app.password ??= { scheme: app.session ? "steps" : "auto", fields: ["username", "password"] };
+    if (app.oauth && app.oauth.privateKeyFile && !app.oauth.signingKey) app.oauth.signingKey = `file:${app.oauth.privateKeyFile}`;
+    if (app.oauth?.clientAuth === "private_key_jwt" && !app.oauth.signingKey) throw new Error(`${path}: app '${name}': private_key_jwt needs signingKey (or privateKeyFile)`);
+    if (app.oauth?.flow === "password" && app.oauth.exchange) throw new Error(`${path}: app '${name}': the password flow and token exchange don't mix`);
     if (app.appToken && app.strategy !== "pki-relay") throw new Error(`${path}: app '${name}': appToken only works with the browser relay`);
     app.baseUrl = app.baseUrl.replace(/\/+$/, "");
     apps[name] = app;
   }
+  const ag = res.data.agents;
+  if (ag && !ag.list[ag.default]) throw new Error(`${path}: agents.default '${ag.default}' is not in agents.list`);
+  if (res.data.approver && apps[res.data.approver.app]?.strategy !== "oauth") throw new Error(`${path}: approver.app must name an oauth app`);
   return { ...res.data, apps };
 }
 

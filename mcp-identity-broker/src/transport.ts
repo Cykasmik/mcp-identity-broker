@@ -93,6 +93,10 @@ export function networkError(e: unknown, title: string, app: string, timeoutMs: 
   const why = err?.cause?.message ?? err?.message ?? String(e);
   if (/407|proxy auth/i.test(code + why))
     return new BrokerError("unreachable", `The proxy in front of ${title} refused the broker's proxy credentials (407).`, app);
+  if (/CERT_REVOKED|certificate revoked/i.test(code + why))
+    return new BrokerError("unreachable", `${title}'s server certificate has been revoked by its CA, so the broker won't send anything to it. Tell the app's owner.`, app);
+  if (/CRL_UNAVAILABLE|UNABLE_TO_GET_CRL|unable to get certificate CRL/i.test(code + why))
+    return new BrokerError("unreachable", `Couldn't check whether ${title}'s certificate has been revoked (${why}), so the broker didn't connect.`, app);
   if (/CERT|SSL|TLS|SELF_SIGNED|UNABLE_TO_VERIFY/i.test(code + why))
     return new BrokerError("unreachable", `Couldn't set up a secure connection to ${title} (${code || why}). The broker may not trust the app's certificate authority (NODE_EXTRA_CA_CERTS).`, app);
   return new BrokerError("unreachable", `Couldn't reach ${title} (${code || why}).`, app);

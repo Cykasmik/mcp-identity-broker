@@ -17,6 +17,7 @@ import { direct, type InResponse, networkError, type OutRequest, readResponse, s
 export interface CallContext {
   user: string;                                   // verified identity key
   headers: Record<string, string | undefined>;    // the MCP request's headers (user tokens live here)
+  agent?: string;                                 // which AI agent is acting (agents config), if any
 }
 
 export interface Result<T> { value: T; notes: string[] }
@@ -105,7 +106,7 @@ export class Adapter {
         const value = raw.replace(/^(bearer|token|basic)\s+/i, "");
         headers[t.header] = `${t.prefix}${value}`;
       }
-      const auditValue = `mcp-identity-broker; user=${ctx.user}`;
+      const auditValue = `mcp-identity-broker; user=${ctx.user}${ctx.agent ? `; agent=${ctx.agent}` : ""}`;
       if (app.auditHeader && app.strategy !== "pki-relay") headers[AUDIT_HEADER] = auditValue;
       const req: OutRequest = { url, method: ep.method, headers };
       if (ep.method === "POST") {
@@ -220,12 +221,14 @@ export class Adapter {
   }
 
   private async viaOAuth(ctx: CallContext, app: AppConfig, req: OutRequest): Promise<InResponse> {
-    const mcpToken = /^Bearer\s+(.+)$/i.exec(ctx.headers["authorization"] ?? "")?.[1];
-    for (let attempt = 0; attempt < 2; attempt++) {
-      const tok = await this.oauth!.token(ctx.user, app, mcpToken);
+    const subject = /^Bearer\s+(.+)$/i.exec(ctx.headers["authorization"] ?? "")?.[1];
+    const who = { subject, agent: ctx.agent, browserOnline: this.hub.isOnline(ctx.user) };
+    let widened = false;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const tok = await this.oauth!.token(ctx.user, app, who);
       let r: Response;
       try {
-        r = await this.oauth!.fetch(ctx.user, app, tok, req.url, req.method, req.headers, req.body);
+        r = await this.oauth!.fetch(app, tok, req.url, req.method, req.headers, req.body);
       } catch (e) {
         if (e instanceof BrokerError) throw e;
         throw networkError(e, app.title ?? app.name, app.name, app.timeoutMs);
@@ -233,8 +236,15 @@ export class Adapter {
       const res = await readResponse(app, r, req.url);
       if (res.status !== 401 && res.status !== 403) return res;
       const ch = challenge(res.headers["www-authenticate"]);
-      if (ch.error === "insufficient_user_authentication" || ch.error === "insufficient_scope" && ch.acr)
+      if (ch.error === "insufficient_user_authentication" || (ch.error === "insufficient_scope" && ch.acr))
         throw this.oauth!.connectError(ctx.user, app, "step_up", ch.acr ?? app.oauth!.acr ?? "mfa");
+      if (ch.error === "insufficient_scope" && ch.scope) {
+        // More permission needed (RFC 6750): re-exchange with it once, or ask the person to grant it.
+        if (app.oauth!.exchange && !widened && this.oauth!.widen(ctx.user, app, ch.scope)) { widened = true; continue; }
+        if (app.oauth!.exchange && !app.oauth!.interactive)
+          throw new BrokerError("denied", `${app.title ?? app.name} needs permission (${ch.scope}) that your organisation's sign-in server won't grant ${ctx.agent ? `to this agent (${ctx.agent}) acting for you` : "you"}.`, app.name);
+        throw this.oauth!.connectError(ctx.user, app, "scope", undefined, ch.scope);
+      }
       if (res.status === 401 && attempt === 0) {
         // Token revoked or expired early: drop the cached one and try once more (refresh/exchange).
         this.oauth!.forget(ctx.user, app.name, "invalid");

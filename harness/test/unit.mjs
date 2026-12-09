@@ -8,7 +8,12 @@ import { extract } from "/app/dist/steps.js";
 import { Vault } from "/app/dist/vault.js";
 import { CookieJar } from "/app/dist/httpx.js";
 import { PasswordManager } from "/app/dist/password.js";
-import { challenge } from "/app/dist/oauth.js";
+import { challenge, lenientFetch } from "/app/dist/oauth.js";
+import { TokenVerifier } from "/app/dist/auth.js";
+import { signer, signJwt } from "/app/dist/keys.js";
+import * as jose from "/app/node_modules/jose/dist/webapi/index.js";
+import { createServer } from "node:http";
+import { generateKeyPairSync } from "node:crypto";
 import { createHash } from "node:crypto";
 import { readFileSync, mkdtempSync, writeFileSync } from "node:fs";
 
@@ -168,6 +173,99 @@ await t("Digest response matches RFC 7616 (MD5, qop=auth)", () => {
 });
 await t("step-up challenge parsed (RFC 9470)", () =>
   eq(challenge('Bearer error="insufficient_user_authentication", error_description="x", acr_values="phr"'), { error: "insufficient_user_authentication", acr: "phr", maxAge: undefined }));
+await t("insufficient_scope challenge names the scope (RFC 6750)", () =>
+  eq(challenge('Bearer error="insufficient_scope", scope="records.read records.restricted"').scope, "records.read records.restricted"));
+
+// ---- lenient token endpoint repair ----
+const fake = (body, ct, status = 200) => async () => new Response(body, { status, headers: { "content-type": ct } });
+const tokReq = { method: "POST", body: new URLSearchParams({ grant_type: "authorization_code", code: "x" }) };
+await t("lenient: form-encoded token answer becomes JSON with a token_type", async () => {
+  const r = await lenientFetch({ name: "x" }, fake("access_token=abc&scope=read,write&expires_in=3600", "application/x-www-form-urlencoded"))("https://as/token", tokReq);
+  eq([r.status, r.headers.get("content-type"), await r.json()], [200, "application/json", { access_token: "abc", scope: "read write", expires_in: 3600, token_type: "bearer" }]);
+});
+await t("lenient: error sent with 200 becomes a 400", async () => {
+  const r = await lenientFetch({ name: "x" }, fake('{"error":"bad_verification_code"}', "application/json"))("https://as/token", tokReq);
+  eq(r.status, 400);
+});
+await t("lenient: odd token_type normalised; non-token requests untouched", async () => {
+  const r = await lenientFetch({ name: "x" }, fake('{"access_token":"a","token_type":"BearerToken"}', "text/plain"))("https://as/token", tokReq);
+  eq((await r.json()).token_type, "bearer");
+  const g = await lenientFetch({ name: "x" }, fake("hello", "text/plain"))("https://api/x", { method: "GET" });
+  eq(await g.text(), "hello");
+});
+
+// ---- signers: what the broker signs with can be verified from its published JWKS ----
+const kdir = mkdtempSync("/tmp/keys-");
+for (const [n, type, opts] of [["ec", "ec", { namedCurve: "P-256" }], ["ed", "ed25519", {}], ["rsa", "rsa", { modulusLength: 2048 }]]) {
+  writeFileSync(`${kdir}/${n}.pem`, generateKeyPairSync(type, opts).privateKey.export({ type: "pkcs8", format: "pem" }));
+  await t(`signer (${n}): JWT verifies against its own JWKS entry`, async () => {
+    const s = signer(`file:${kdir}/${n}.pem`, `k-${n}`);
+    const jwt = await signJwt(s, { sub: "agent", exp: Math.floor(Date.now() / 1000) + 60 });
+    const set = jose.createLocalJWKSet({ keys: await s.jwks() });
+    const { payload, protectedHeader } = await jose.jwtVerify(jwt, set);
+    eq([payload.sub, protectedHeader.kid], ["agent", `k-${n}`]);
+  });
+}
+
+// ---- inbound token verification: JWKS rotation, algorithms, audience, scope ----
+const keys = {};
+for (const [kid, alg] of [["k1", "ES256"], ["k2", "PS256"], ["k3", "EdDSA"], ["k4", "RS256"]]) keys[kid] = { alg, ...(await jose.generateKeyPair(alg, { extractable: true })) };
+let published = ["k1"], jwksHits = 0;
+const idp = createServer(async (req, res) => {
+  const base = `http://127.0.0.1:${idp.address().port}`;
+  if (req.url === "/.well-known/openid-configuration") return res.end(JSON.stringify({ issuer: base, jwks_uri: `${base}/jwks` }));
+  jwksHits++;
+  res.setHeader("content-type", "application/json");
+  res.end(JSON.stringify({ keys: await Promise.all(published.map(async (k) => ({ ...(await jose.exportJWK(keys[k].publicKey)), kid: k, alg: keys[k].alg }))) }));
+});
+await new Promise((r) => idp.listen(0, "127.0.0.1", r));
+const ISS = `http://127.0.0.1:${idp.address().port}`;
+const mint = (kid, claims = {}) => new jose.SignJWT({ email: "Alice@Lab.test", azp: "librechat", aud: ["https://broker/mcp"], scope: "openid mcp:tools", ...claims })
+  .setProtectedHeader({ alg: keys[kid].alg, kid }).setIssuer(ISS).setSubject("s1").setIssuedAt().setExpirationTime("5m").sign(keys[kid].privateKey);
+const V = (o = {}) => new TokenVerifier({ issuers: [ISS], clients: ["librechat"], resource: "https://broker/mcp", scopes: ["mcp:tools"], skewSec: 30, jwksCooldownSec: 0, ...o });
+await t("verifier: ES256 token with the broker in aud and the scope -> alice", async () => {
+  const r = await V().verify(await mint("k1"));
+  eq([r.ok, r.who?.key], [true, "alice@lab.test"]);
+});
+await t("verifier: IdP rotates to PS256 then EdDSA keys -> new kids fetched, accepted", async () => {
+  const v = V();
+  await v.verify(await mint("k1"));
+  published = ["k1", "k2", "k3"];
+  eq([(await v.verify(await mint("k2"))).ok, (await v.verify(await mint("k3"))).ok], [true, true]);
+});
+await t("verifier: token for another API (aud) -> invalid_token naming the audience", async () => {
+  const r = await V().verify(await mint("k1", { aud: "https://other-api" }));
+  eq([r.ok, r.error, /audience/.test(r.reason)], [false, "invalid_token", true]);
+});
+await t("verifier: missing scope -> insufficient_scope", async () => eq((await V().verify(await mint("k1", { scope: "openid" }))).error, "insufficient_scope"));
+await t("verifier: Entra-style scp array counts as scope", async () => eq((await V().verify(await mint("k1", { scope: undefined, scp: ["mcp:tools"] }))).ok, true));
+await t("verifier: HS256 token signed with the public key (alg confusion) -> refused", async () => {
+  const pub = Buffer.from(JSON.stringify(await jose.exportJWK(keys.k1.publicKey)));
+  const forged = await new jose.SignJWT({ email: "alice@lab.test", azp: "librechat", aud: "https://broker/mcp", scope: "mcp:tools" }).setProtectedHeader({ alg: "HS256", kid: "k1" })
+    .setIssuer(ISS).setExpirationTime("5m").sign(new Uint8Array(pub));
+  eq((await V().verify(forged)).ok, false);
+});
+await t("verifier: untrusted issuer and expired tokens refused", async () => {
+  const other = await new jose.SignJWT({ email: "alice@lab.test" }).setProtectedHeader({ alg: "ES256", kid: "k1" }).setIssuer("https://evil").setExpirationTime("5m").sign(keys.k1.privateKey);
+  const old = await new jose.SignJWT({ email: "alice@lab.test", azp: "librechat", aud: "https://broker/mcp", scope: "mcp:tools" }).setProtectedHeader({ alg: "ES256", kid: "k1" })
+    .setIssuer(ISS).setIssuedAt(Math.floor(Date.now() / 1000) - 600).setExpirationTime(Math.floor(Date.now() / 1000) - 300).sign(keys.k1.privateKey);
+  eq([(await V().verify(other)).ok, (await V().verify(old)).ok], [false, false]);
+});
+await t("verifier: a flood of made-up kids costs one JWKS fetch (cooldown)", async () => {
+  const v = V({ jwksCooldownSec: 30 });
+  await v.verify(await mint("k1"));
+  const before = jwksHits;
+  for (let i = 0; i < 20; i++) {
+    const fake = await new jose.SignJWT({ email: "alice@lab.test" }).setProtectedHeader({ alg: "ES256", kid: `rnd-${i}` }).setIssuer(ISS).setExpirationTime("5m").sign(keys.k1.privateKey);
+    await v.verify(fake);
+  }
+  ok(jwksHits - before <= 1, `${jwksHits - before} fetches`);
+});
+await t("verifier: RFC 9728 metadata names the resource and its issuers", () => {
+  const m = V().metadata("https://broker/mcp");
+  eq([m.resource, m.authorization_servers, m.scopes_supported], ["https://broker/mcp", [ISS], ["mcp:tools"]]);
+});
+idp.close();
 
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

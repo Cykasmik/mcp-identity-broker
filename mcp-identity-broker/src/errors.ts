@@ -46,6 +46,10 @@ export function httpError(app: string, title: string, status: number, headers: R
   const body = bodyText.slice(0, 4000);
   if (status === 401 && /negotiate|ntlm/i.test(www))
     return new BrokerError("windows_login", `${title} needs Windows login (${www.split(/[ ,]/)[0]}) and your browser didn't complete it. Its address must be in the browser's integrated-authentication allowlist (a desktop policy).`, app);
+  if ((status === 401 || status === 403) && /certificate (has been )?revoked|revoked certificate|certificate revoked/i.test(body))
+    return new BrokerError("denied", `${title} refused your certificate because it has been revoked. You'll need a new certificate (or smartcard) from whoever issues them.`, app);
+  if ((status === 401 || status === 403) && /certificate not trusted|unknown ca|unable to verify/i.test(body))
+    return new BrokerError("denied", `${title} doesn't trust the issuer of your certificate. The app owner needs to add your certificate authority (and its issuing CA) to the app's trust list.`, app);
   if ((status === 403 || status === 401) && /client certificate|403\.7|ssl certificate|certificate required/i.test(body))
     return new BrokerError("cert_renegotiation", `${title} asked for your certificate after the connection was set up. Browsers can't do that on TLS 1.3. The app owner needs to require certificates at the start of the connection (or the server must stay on TLS 1.2).`, app);
   if (status === 401 || status === 403)

@@ -15,11 +15,16 @@ to the next one the app allows, telling the person exactly what to do when only 
 
 | Method | `strategy` | The person does | Tested against |
 |---|---|---|---|
-| Token exchange (RFC 8693) or Entra-style on-behalf-of, from the LibreChat sign-in | `oauth` + `exchange` | nothing | SIMULATED PingFederate, Keycloak standard token exchange |
+| Token exchange (RFC 8693) or Entra-style on-behalf-of, from the LibreChat sign-in, optionally with an actor token naming the AI agent | `oauth` + `exchange` | nothing | SIMULATED PingFederate, Keycloak standard token exchange |
+| CIBA: the sign-in is pushed to the person's phone | `oauth` + `ciba` | taps Approve on their phone | SIMULATED PingFederate (poll mode) |
 | OAuth 2.1 code flow: PKCE, PAR, DPoP (with server nonces), `private_key_jwt`, `tls_client_auth` with certificate-bound tokens, RFC 8707 resources, refresh-token rotation, revocation | `oauth` | signs in to the app once (Connect button) | SIMULATED PingFederate (strict profile) |
 | Step-up (RFC 9470): API asks for a stronger sign-in (`insufficient_user_authentication`) | `oauth` | confirms with MFA or a passkey (Verify button) | TOTP, WebAuthn passkey |
+| Public client (no secret): PKCE + DPoP | `oauth` + `clientAuth: none` | signs in once | SIMULATED PingFederate |
+| Device code (RFC 8628), when the broker's redirect URI can't be registered | `oauth` + `flow: device` | enters a code on the sign-in server's page | SIMULATED PingFederate |
 | Classic OAuth: no discovery, client secret, short-lived tokens, account picker | `oauth` | signs in once | same server, classic client |
-| Browser relay: client certificate, smartcard, SSO cookie, SAML/OIDC/gateway session, Kerberos | `pki-relay` | nothing (uses their browser) | mTLS apps, SAML/OIDC redirects, SPNEGO |
+| 2012-era OAuth 2.0: no discovery, no OpenID Connect, `plain` PKCE only, form-encoded answers, errors with HTTP 200, non-rotating refresh | `oauth` + `pkce: plain` + `identityFrom: url` | signs in once | SIMULATED legacy OAuth server |
+| Resource-owner password grant (deprecated, but still out there) | `oauth` + `flow: password` | types their password once on a broker page; only tokens are kept | same legacy server |
+| Browser relay: client certificate, smartcard, SSO cookie, SAML/OIDC/gateway session, Kerberos | `pki-relay` | nothing (uses their browser) | mTLS apps, SAML/OIDC redirects, SPNEGO, a TLS-terminating gateway that checks the certificate chain and OCSP and forwards the certificate in a header |
 | Browser relay with multi-step apps: SharePoint form digest, ASP.NET viewstate, XSRF cookie | `pki-relay` + `prelude` | nothing | SIMULATED SharePoint-style and WebForms apps |
 | Browser relay, app's own MFA sign-in page | `pki-relay` (extension) | finishes the sign-in in the tab the extension shows | TOTP page |
 | Browser relay, single-page app that keeps its own token (MSAL-style) | `pki-relay` + `appToken` (extension) | nothing, or signs in in the tab shown | SPA signing in with Ping |
@@ -32,30 +37,42 @@ to the next one the app allows, telling the person exactly what to do when only 
 |---|---|
 | `search` | Searches every connector the person has approved, in parallel, each with its own deadline. Returns hits plus a plain-English reason for every source that couldn't answer. Optional `sources` to narrow it. |
 | `fetch` | Reads one item from a hit (`source` + `id`). |
-| `connectors` | Lists the connectors, how each signs in, whether it's connected, and the person's approval status. |
+| `connectors` | Lists the connectors, how each signs in, whether it's connected, the person's approval status, the acting agent and the connectors that agent may not use. |
 | `request_access` | Opens the approval prompt in the person's LibreChat tab, and returns sign-in links for apps the person must connect. The model can ask; only the person can approve or sign in. |
 
 ## How a call runs
 
 1. LibreChat calls `/mcp` with the person's OIDC access token. The broker verifies it
-   (signature against the issuer's keys, issuer, expiry, client) and identifies the person by email.
-2. **Consent.** Connectors the person hasn't approved are skipped and a single approval dialog
+   (signature against the issuer's keys, issuer, expiry, client, and with `BROKER_RESOURCE` set,
+   that the token names the broker in `aud` and carries `BROKER_REQUIRED_SCOPES`) and identifies
+   the person by email. A token that fails gets a 401 or 403 whose `WWW-Authenticate` header points
+   at the broker's RFC 9728 metadata (`/.well-known/oauth-protected-resource/mcp`).
+2. **Agent.** The acting AI agent comes from the `X-Agent-Id` header LibreChat sets per MCP server
+   entry (or the token's `act` claim, or `agents.default`). An unknown agent is refused. A call
+   reaches an app only if the person **and** the agent may use it.
+3. **Consent.** Connectors the person hasn't approved are skipped and a single approval dialog
    opens in their LibreChat tab. Approvals can only be made there, over their authenticated relay socket.
-3. **`user-token` apps:** the broker calls the app directly with the person's own token, which
+   Apps with `approval.per: request` also ask before **every** call: a dialog in the person's
+   LibreChat tab ("LibreChat assistant wants to search for "depot" in Depot ledger", with a 4-digit
+   code), or, when the tab isn't open, a CIBA push to their phone with the same text and code.
+4. **`user-token` apps:** the broker calls the app directly with the person's own token, which
    LibreChat sends per call from `customUserVars`.
-4. **`pki-relay` apps:** the broker parks the call and pushes it down the `/relay` WebSocket to
+5. **`pki-relay` apps:** the broker parks the call and pushes it down the `/relay` WebSocket to
    the person's LibreChat tab (`frontend/relay-agent.js`). Their browser makes the request, so
    the app sees their certificate, cookies or Kerberos ticket and applies their entitlements.
    With the broker extension installed, the extension's service worker makes it instead: no CORS,
    no mixed-content block, and expired SSO sessions renewed in a background tab.
-5. **`oauth` apps:** token exchange first (no prompt), then the person's stored grant (refreshed
-   and rotated as needed), else a `connect_required` answer with a sign-in link, also shown as a
-   Connect button in their LibreChat tab. Calls carry DPoP proofs or the broker's client
-   certificate when the token is bound to them.
-6. **`password` apps:** the person's own credentials for that app, entered once on a broker page
+6. **`oauth` apps:** token exchange first (no prompt, with an actor token naming the agent when
+   `exchange.actor` is on), then the person's stored grant (refreshed and rotated as needed), then
+   a CIBA push to their phone (`ciba`), else a `connect_required` answer with a sign-in link, also
+   shown as a Connect button in their LibreChat tab. Calls carry DPoP proofs or the broker's client
+   certificate when the token is bound to them. When the API answers `insufficient_scope`, an
+   exchange app re-exchanges once with the wider scope; a connected app sends the person a link
+   that asks for it.
+7. **`password` apps:** the person's own credentials for that app, entered once on a broker page
    in their browser and sealed in the vault. Basic or Digest is chosen from the app's 401; login
    forms and API-key logins run as `session` steps, renewed when the app says the session is gone.
-7. The response is decoded by what it really is (JSON, XML/SOAP, HTML, PDF, text), mapped to
+8. The response is decoded by what it really is (JSON, XML/SOAP, HTML, PDF, text), mapped to
    hits or an item, and returned. Failures are classified, never "error 500".
 
 ## What it copes with
@@ -95,7 +112,21 @@ to the next one the app allows, telling the person exactly what to do when only 
 | App's own MFA page | Extension shows the person the sign-in tab; `interaction_required` if they don't finish in 45 s (the tab stays open) |
 | Single-page app with its own token | Extension opens the app, sees the token it sends its API (or reads it from web storage), and uses it in the browser only |
 | Forward proxy that wants credentials | `proxy` with credentials from env vars |
-| Workload certificate for the broker itself | `tls` client certificate on direct calls (also binds OAuth tokens, RFC 8705) |
+| Workload certificate for the broker itself | `tls` client certificate on direct calls (also binds OAuth tokens, RFC 8705); the chain (leaf + intermediates) is sent, and the files are re-read when they change, so SPIFFE/cert-manager rotation needs no restart |
+| SPIFFE identity (X.509-SVID with a `spiffe://` URI SAN) | `tls_client_auth` against a client registered by SAN URI; tokens re-bound to the new SVID after rotation |
+| App on a private CA, or whose server certificate is revoked | `tls.caFile` trusts only that bundle; `tls.crlFiles` / `crlUrls` refuse revoked certificates (`unreachable`, "revoked"); a CRL that can't be fetched fails closed |
+| Person's certificate revoked (gateway checks OCSP) | `denied`: "your certificate has been revoked" |
+| Person's certificate from a CA the app doesn't trust | `denied`: what the app owner must add |
+| API wants more scope (`insufficient_scope`) | Exchange apps re-exchange with it once; if the server still won't grant it to this agent: "won't grant … to this agent". Code-flow apps: `connect_required` with a link that asks for the wider scope |
+| Agent not allowed an app | `denied`, naming the agent (checked before consent) |
+| Person declines a per-request approval (tab or phone) | `denied`: "you declined this request"; no call is made |
+| Nobody answers an approval or CIBA push in time | `interaction_required` |
+| A gateway (PingAccess-style) in front of the app | The broker sends the person's Ping token; the gateway validates it and injects identity. Headers the broker didn't set never get through |
+| Two corporate proxies in a row | `proxy` to the first; the chain is the proxies' business |
+| Non-conforming token endpoints | `lenient` (default on) repairs form-encoded bodies, errors returned with 200, a missing or odd `token_type`, comma-separated scopes and string `expires_in` |
+| Server offers only `plain` PKCE, or none | `pkce: auto` uses S256 if offered, else plain, else none |
+| No ID token, no userinfo (plain OAuth 2.0) | `identityFrom: url` reads the account from an API (`identityPath`) so `matchIdentity` still holds |
+| IdP rotates its signing keys, or changes algorithm | The new `kid` is fetched (RS, PS, ES and EdDSA); unknown-`kid` floods are rate-limited by `JWKS_COOLDOWN_SEC` |
 
 ## Run
 
@@ -116,6 +147,13 @@ npm run build && npm start
 | `BROKER_PUBLIC_URL` | Where people's browsers reach the broker (OAuth callback `…/oauth/callback`, connect pages). Overrides `publicUrl` |
 | `BROKER_VAULT_KEY` | Secret for the vault holding OAuth grants and app passwords (AES-256-GCM). Without it they're kept in memory only and people reconnect after a restart |
 | `VAULT_STORE` | Vault file (default `data/vault.json`) |
+| `BROKER_VAULT_KMS` | `vault-transit:<key>`: envelope encryption. The vault's data key is kept only wrapped by the KMS (in `<VAULT_STORE>.dek`) and rewrapped with the newest KMS key version at startup |
+| `VAULT_ADDR`, `VAULT_TOKEN` or `VAULT_ROLE_ID` + `VAULT_SECRET_ID`, `VAULT_TRANSIT_MOUNT` | HashiCorp Vault for `vault-transit:` keys (AppRole login preferred; mount default `transit`). Any KMS/HSM with a Transit-style API fits behind the same `Signer` interface |
+| `BROKER_RESOURCE` | The broker's own resource id, e.g. `https://broker.example.com/mcp`. When set, tokens must name it in `aud` (MCP authorization) |
+| `BROKER_REQUIRED_SCOPES` | Space-separated scopes every MCP token must carry, e.g. `mcp-tools` |
+| `TOKEN_SKEW_SEC` | Clock skew allowed on token times (default 30) |
+| `JWKS_COOLDOWN_SEC` | Minimum time between JWKS refetches for an unknown `kid` (default 30) |
+| `JWKS_PUBLISH_LEAD_SEC` | How long a new KMS signing key is published in the broker's JWKS before it's used (default 70), so servers that cache it see it first |
 | *your names* | Client secrets and proxy credentials, named in `apps.yaml` (`clientSecretEnv`, `proxy.usernameEnv`, ...); never in the file |
 
 LibreChat must run v0.8.8 or later with `OPENID_REUSE_TOKENS=true` and send the token (see
@@ -190,7 +228,7 @@ apps:
       issuer: https://idp.example.com        # discovery; or authorizationEndpoint + tokenEndpoint (+ revocationEndpoint)
       clientId: broker
       clientAuth: private_key_jwt            # none | client_secret_basic | client_secret_post | private_key_jwt | tls_client_auth
-      privateKeyFile: /run/secrets/broker.key   # PKCS#8 PEM; privateKeyKid optional
+      signingKey: vault-transit:broker-signer   # or file:/run/secrets/broker.key (PKCS#8); privateKeyFile still works
       clientSecretEnv: APP_CLIENT_SECRET     # for the client_secret_* methods
       scope: openid email offline_access app.read
       resource: https://api.example.com      # RFC 8707; audience: for servers that want that instead
@@ -198,9 +236,16 @@ apps:
       prompt: select_account
       par: auto                              # auto | always | never   (auto = when the server offers it)
       dpop: auto                             # auto | always | never   (never combined with mTLS binding)
+      flow: code                             # code | device (RFC 8628) | password (ROPC, legacy)
+      pkce: auto                             # auto | S256 | plain | off
+      ciba: off                              # off | fallback (when their browser isn't open) | prefer
       matchIdentity: true                    # the signed-in account's email must be the person's
+      identityFrom: auto                     # auto | id_token | userinfo | url
+      identityUrl: https://app.example.com/api/user   # with identityFrom: url
+      identityPath: "email|mail|userPrincipalName|upn"
+      lenient: true                          # repair non-conforming token responses
       interactive: true                      # false: exchange only, never send the person to sign in
-      exchange: { style: rfc8693, resource: https://api.example.com, audience: x, scope: y, fallback: true }   # style obo = Entra-style
+      exchange: { style: rfc8693, resource: https://api.example.com, audience: x, scope: y, fallback: true, actor: true }   # style obo = Entra-style; actor: send an actor token naming the agent
     password:                                # strategy password
       scheme: auto                           # auto (from the 401) | basic | digest | steps
       fields: [username, password]
@@ -212,7 +257,12 @@ apps:
         - { path: /login, extract: { csrf: "css:input[name=_csrf]@value" } }
         - { path: /j_security_check, method: POST, body: "_csrf={csrf}&j_username={username}&j_password={password}" }
     proxy: { url: "http://proxy:3128", usernameEnv: PROXY_USER, passwordEnv: PROXY_PASS }
-    tls: { certFile: /run/secrets/broker.crt, keyFile: /run/secrets/broker.key }   # broker's own client cert
+    tls:                                     # broker's own client cert, and how it trusts the app
+      certFile: /run/svid/svid.pem           # leaf + intermediates; re-read when it changes
+      keyFile: /run/svid/svid.key
+      caFile: /etc/pki/app-ca.pem            # trust only this bundle
+      crlUrls: [http://pki.example.com/crl/int.crl, http://pki.example.com/crl/root.crl]   # or crlFiles
+    approval: { per: request, via: browser-then-ciba, timeoutSec: 60 }   # ask before every call
     timeoutMs: 15000                         # 1000-120000
     maxBytes: 5000000
     maxHits: 20
@@ -243,12 +293,29 @@ apps:
 
 relay: { timeoutMs: 20000 }
 consent: { required: true, days: 30, store: data/grants.json }
+agents:                                      # AI agents acting through the broker
+  header: X-Agent-Id                         # set by LibreChat per MCP server entry, never by the model
+  default: assistant
+  issuer: https://broker.example.com         # iss of actor tokens (default: publicUrl)
+  signingKey: vault-transit:broker-signer    # published at /.well-known/jwks.json
+  list:
+    assistant: { title: LibreChat assistant, apps: ["*"] }
+    research: { title: Research agent, apps: [ping-actor, pa-ledger] }
+approver: { app: ping-ciba, loginHint: email }   # OAuth app whose client sends approval pushes (CIBA)
 ```
+
+The broker publishes its signing keys at `/.well-known/jwks.json` (public parts only, `max-age=60`).
+Register that URL as the `jwks_uri` of the broker's clients at servers that verify its
+`private_key_jwt` assertions or actor tokens. When the KMS key rotates, the new version is
+published for `JWKS_PUBLISH_LEAD_SEC` before the broker signs with it.
 
 ## Caller authentication
 
 The broker never trusts a client-supplied user id. Every MCP call must carry the person's OIDC
-access token, verified by the broker itself; `X-User-Id` is ignored for authorisation. Relay
+access token, verified by the broker itself; `X-User-Id` is ignored for authorisation. Several
+issuers can be trusted (`OIDC_ISSUER` comma-separated); discovery tries OpenID Connect, then
+RFC 8414. With `BROKER_RESOURCE` set, the broker is a proper MCP-authorization resource server:
+audience and scope are checked, and clients are pointed at its protected-resource metadata. Relay
 sockets accept LibreChat's own session token (HS256, `JWT_SECRET`) or the IdP token, bound to
 the same email, so a tool call can only ever reach the browser of the person who made it.
 Every call is logged as JSON with the verified user, tool, sources and outcome; never a token.
@@ -275,9 +342,13 @@ Honest limits, so nobody is surprised:
 - **Write operations.** Read-only by design.
 - **NTLM/Kerberos from the broker itself** (direct mode). Windows login works through the
   person's browser only; Kerberos constrained delegation needs the domain team.
-- **OAuth grants not implemented**: device code, CIBA, SAML 2.0 bearer assertion (RFC 7522),
-  and the implicit / password grants (deprecated). Token exchange and on-behalf-of cover the
-  no-prompt cases.
+- **OAuth grants not implemented**: SAML 2.0 bearer assertion (RFC 7522), JWT bearer from a
+  person's assertion (RFC 7523 as a user grant), and the implicit grant. CIBA is poll mode only
+  (no ping or push delivery). Token exchange and on-behalf-of cover the no-prompt cases.
+- **KMS back ends**: HashiCorp Vault Transit is implemented and tested; AWS KMS, Azure Key Vault,
+  GCP KMS and PKCS#11 HSMs need a `Signer` (and key-wrap) implementation each.
+- **OCSP from the broker itself.** The broker checks server certificates against CRLs; OCSP is
+  checked by the gateway in the tested setup, not by the broker.
 - **Per-request signing with the person's smartcard** (signed XML/CMS requests). The browser
   presents the certificate at TLS only.
 - **MFA that can't be done in a browser tab** (hardware tokens that need a desktop agent).

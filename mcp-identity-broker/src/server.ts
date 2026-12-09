@@ -1,5 +1,6 @@
 import { createServer } from "node:http";
-import { verifyOidc, verifyRelayToken } from "./auth.js";
+import { verifier, verifyRelayToken } from "./auth.js";
+import { publishedJwks, signer } from "./keys.js";
 import express from "express";
 import { z } from "zod";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -20,9 +21,17 @@ const publicUrl = (process.env.BROKER_PUBLIC_URL ?? config.publicUrl ?? `http://
 const hub = new RelayHub(config.relay.timeoutMs);
 const consent = new ConsentStore(process.env.CONSENT_STORE ?? config.consent.store, config.consent.days, config.apps);
 const vault = new Vault(process.env.VAULT_STORE ?? "data/vault.json");
+await vault.ready;
 const tickets = new Tickets(publicUrl);
 const connected = (user: string, appName: string) => hub.notify(user, { type: "connected", app: appName });
-const oauth = new OAuthManager(config.apps, vault, tickets, connected);
+const agents = config.agents;
+const oauth = new OAuthManager(config.apps, vault, tickets, connected,
+  (name) => agents ? { id: name ?? agents.default, issuer: agents.issuer ?? publicUrl, signingKey: agents.signingKey } : undefined);
+// Load every signing key now, so /.well-known/jwks.json publishes them before first use.
+for (const a of Object.values(config.apps)) if (a.oauth?.clientAuth === "private_key_jwt" && a.oauth.signingKey) signer(a.oauth.signingKey, a.oauth.privateKeyKid);
+if (agents?.signingKey) signer(agents.signingKey);
+const mcpResource = process.env.BROKER_RESOURCE ?? `${publicUrl}/mcp`;
+const resourceMetadataUrl = `${publicUrl}/.well-known/oauth-protected-resource/mcp`;
 const passwords = new PasswordManager(config.apps, vault, tickets, connected);
 const pipeline = new Pipeline(config, hub, consent, oauth, passwords);
 
@@ -43,17 +52,30 @@ app.post("/mcp", async (req, res) => {
   // Identity comes ONLY from a verified OIDC access token (LibreChat sends the signed-in
   // user's token via {{LIBRECHAT_OPENID_ACCESS_TOKEN}}). X-User-Id is ignored for authz.
   const bearer = /^Bearer\s+(.+)$/i.exec(headers["authorization"] ?? "")?.[1];
-  const who = await verifyOidc(bearer);
-  if (!who) {
-    console.warn(JSON.stringify({ at: new Date().toISOString(), event: "mcp-unauthenticated", ...describeToken(bearer, headers["authorization"]) }));
-    res.status(401).set("WWW-Authenticate", 'Bearer error="invalid_token"').json(jsonRpcError("Unauthenticated: a valid OIDC access token is required"));
+  const v = await verifier().verify(bearer);
+  if (!v.ok) {
+    // RFC 9728 / MCP authorization: tell the client where to find out how to get a token for us.
+    console.warn(JSON.stringify({ at: new Date().toISOString(), event: "mcp-unauthenticated", why: v.reason, ...describeToken(bearer, headers["authorization"]) }));
+    const scope = v.error === "insufficient_scope" ? `, scope="${verifier().opts.scopes.join(" ")}"` : "";
+    res.status(v.error === "insufficient_scope" ? 403 : 401)
+      .set("WWW-Authenticate", `Bearer resource_metadata="${resourceMetadataUrl}", error="${v.error}", error_description="${v.reason.replace(/"/g, "'")}"${scope}`)
+      .json(jsonRpcError(v.error === "insufficient_scope" ? `Forbidden: the token lacks scope ${verifier().opts.scopes.join(" ")}` : "Unauthenticated: a valid access token for this broker is required"));
     return;
   }
+  const who = v.who;
   const userId = who.key;
-  console.log(JSON.stringify({ at: new Date().toISOString(), event: "mcp", user: userId, sub: who.subject, method: req.body?.method, tool: req.body?.params?.name }));
+  // Which agent is acting: the header LibreChat sets for this MCP server entry, else the IdP's own
+  // act claim, else the default. An unknown agent is refused rather than treated as the default.
+  const agent = agents ? (headers[agents.header.toLowerCase()]?.trim() || who.agent || agents.default) : undefined;
+  if (agents && agent && !agents.list[agent]) {
+    console.warn(JSON.stringify({ at: new Date().toISOString(), event: "mcp-unknown-agent", user: userId, agent }));
+    res.status(403).json(jsonRpcError(`Unknown agent '${agent}'.`));
+    return;
+  }
+  console.log(JSON.stringify({ at: new Date().toISOString(), event: "mcp", user: userId, sub: who.subject, agent, method: req.body?.method, tool: req.body?.params?.name }));
 
-  const server = new McpServer({ name: "identity-broker", version: "0.2.0" });
-  const ctx = { user: userId, headers };
+  const server = new McpServer({ name: "identity-broker", version: "0.4.0" });
+  const ctx = { user: userId, headers, agent };
 
   server.registerTool(
     "search",
@@ -104,10 +126,11 @@ app.post("/mcp", async (req, res) => {
       inputSchema: {},
     },
     async () => {
-      const c = pipeline.connectors(userId);
+      const c = pipeline.connectors(userId, agent);
       const lines = [
         `Browser connected to broker: ${c.browserConnected ? "yes" : "no"}${c.extension ? " (with extension)" : ""}`,
-        ...c.apps.map((a) => `- ${a.name}: ${a.title} <${a.url}> — signs in with ${a.signIn}; connection: ${a.connection}; approval: ${a.consent}`),
+        ...(agent ? [`Acting agent: ${agent}`] : []),
+        ...c.apps.map((a) => `- ${a.name}: ${a.title} <${a.url}> — signs in with ${a.signIn}; connection: ${a.connection}; approval: ${a.consent} (${a.approval})${a.agentAllowed ? "" : "; not allowed for this agent"}`),
       ];
       return { content: [{ type: "text", text: lines.join("\n") }], structuredContent: c };
     },
@@ -138,6 +161,14 @@ app.post("/mcp", async (req, res) => {
   await transport.handleRequest(req, res, req.body);
 });
 
+// MCP authorization: protected-resource metadata (RFC 9728), and the broker's public signing keys
+// (private_key_jwt client assertions, agent actor tokens) for servers that register a jwks_uri.
+const prm = (_req: express.Request, res: express.Response) => void res.set("Cache-Control", "max-age=300").json(verifier().metadata(mcpResource));
+app.get("/.well-known/oauth-protected-resource", prm);
+app.get("/.well-known/oauth-protected-resource/mcp", prm);
+app.get("/.well-known/jwks.json", async (_req, res) => {
+  res.set("Cache-Control", "max-age=60").type("application/jwk-set+json").send(JSON.stringify(await publishedJwks()));
+});
 app.get("/healthz", (_req, res) => res.json({ ok: true, apps: Object.keys(config.apps).length }));
 // The page agent LibreChat loads (via a <script> tag or the extension). Contains no secrets.
 app.use("/agent", express.static(new URL("../frontend", import.meta.url).pathname, { maxAge: "5m" }));

@@ -5,6 +5,10 @@
 // JWT access tokens per resource (RFC 8707), token exchange (RFC 8693) and an Entra-style
 // on-behalf-of grant, step-up via acr_values, account picker, password + TOTP + passkeys.
 // Ping-style endpoint paths and port (9031).
+// Stage 6 adds: CIBA with a simulated phone app (PingID-style push), the device flow, RFC 8693
+// actor tokens (the AI agent named in an act claim, with per-agent policy), clients registered by
+// jwks_uri (the broker's published keys, KMS-held) and by SPIFFE ID (tls_client_auth_san_uri), a
+// public client, and an API that needs an extra scope for restricted records.
 //
 // Same process also serves:
 //   https://api.internal.test:9443  resource APIs that validate DPoP / mTLS binding / acr
@@ -24,6 +28,12 @@ import {
 const ISSUER = "https://ping.internal.test:9031";
 const KC_ISSUER = process.env.KC_ISSUER || "https://sso.internal.test:8443/realms/lab";
 const BROKER_REDIRECT = "https://broker.lab.test/oauth/callback";
+const BROKER_ISS = "https://broker.lab.test";
+const BROKER_JWKS = `${BROKER_ISS}/.well-known/jwks.json`;
+const CIBA = "urn:openid:params:grant-type:ciba";
+const DEVICE = "urn:ietf:params:oauth:grant-type:device_code";
+// Per-agent policy for actor tokens: which resources an agent may act on, and its clearance.
+const AGENTS = { assistant: { clearance: "restricted" }, research: { clearance: "general" } };
 const SPA_ORIGIN = "https://spa.internal.test:8446";
 const API = "https://api.internal.test";
 const tlsOpts = { key: fs.readFileSync("/certs/server.key"), cert: fs.readFileSync("/certs/server.crt"), ca: fs.readFileSync("/certs/ca.crt") };
@@ -67,6 +77,9 @@ const RESOURCES = {
   [`${API}/mtls`]: { scope: "mtls.read", accessTokenFormat: "jwt", accessTokenTTL: 300 },
   [`${API}/obo`]: { scope: "obo.read", accessTokenFormat: "jwt", accessTokenTTL: 300 },
   [`${API}/spa`]: { scope: "spa.read", accessTokenFormat: "jwt", accessTokenTTL: 300 },
+  [`${API}/agent`]: { scope: "agent.read agent.restricted", accessTokenFormat: "jwt", accessTokenTTL: 300 },
+  [`${API}/gateway`]: { scope: "gateway.read", accessTokenFormat: "jwt", accessTokenTTL: 300 },
+  [`${API}/svid`]: { scope: "svid.read", accessTokenFormat: "jwt", accessTokenTTL: 300 },
 };
 const TE = "urn:ietf:params:oauth:grant-type:token-exchange";
 const JWTB = "urn:ietf:params:oauth:grant-type:jwt-bearer";
@@ -93,6 +106,22 @@ const provider = new Provider(ISSUER, {
       redirect_uris: [BROKER_REDIRECT], response_types: ["code"], grant_types: ["authorization_code", "refresh_token"],
       scope: "openid offline_access email classic.read",
     },
+    { // An AI-agent broker registered by jwks_uri: its keys live in a KMS and rotate there; Ping
+      // fetches them from the broker. Token exchange with actor tokens, CIBA (poll), device flow.
+      client_id: "broker-agent", token_endpoint_auth_method: "private_key_jwt", token_endpoint_auth_signing_alg: "ES256",
+      jwks_uri: BROKER_JWKS, redirect_uris: [BROKER_REDIRECT], response_types: ["code"],
+      grant_types: ["authorization_code", "refresh_token", TE, CIBA, DEVICE], backchannel_token_delivery_mode: "poll",
+      scope: "openid offline_access email agent.read agent.restricted gateway.read",
+    },
+    { // A workload identified by its SPIFFE ID (X.509-SVID from the issuing CA), not a subject DN.
+      client_id: "broker-spiffe", token_endpoint_auth_method: "tls_client_auth", tls_client_auth_san_uri: "spiffe://lab.test/ns/ai/sa/mcp-identity-broker",
+      tls_client_certificate_bound_access_tokens: true, redirect_uris: [BROKER_REDIRECT], response_types: ["code"],
+      grant_types: ["authorization_code", "refresh_token"], scope: "openid offline_access email svid.read",
+    },
+    { // A public client (no secret at all): PKCE + DPoP is all that protects its tokens.
+      client_id: "broker-public", token_endpoint_auth_method: "none", redirect_uris: [BROKER_REDIRECT], response_types: ["code"],
+      grant_types: ["authorization_code", "refresh_token"], dpop_bound_access_tokens: true, scope: "openid offline_access email agent.read",
+    },
     { // The single-page app: public client, PKCE.
       client_id: "spa", token_endpoint_auth_method: "none", redirect_uris: [`${SPA_ORIGIN}/`], response_types: ["code"],
       grant_types: ["authorization_code"], scope: "openid email spa.read",
@@ -100,8 +129,11 @@ const provider = new Provider(ISSUER, {
   ],
   jwks: { keys: signing },
   findAccount,
+  // An enterprise IdP fetches internal jwks_uri / sector URLs: turn off the library's public-internet
+  // SSRF guard (it refuses private addresses), as an on-premises deployment would.
+  fetch: (url, options) => { delete options.dispatcher; return globalThis.fetch(url, options); },
   claims: { openid: ["sub"], email: ["email", "email_verified"], profile: ["name"] },
-  scopes: ["openid", "offline_access", "email", "profile", "records.read", "classic.read", "stepup.read", "mtls.read", "obo.read", "spa.read"],
+  scopes: ["openid", "offline_access", "email", "profile", "records.read", "classic.read", "stepup.read", "mtls.read", "obo.read", "spa.read", "agent.read", "agent.restricted", "gateway.read", "svid.read"],
   acrValues: ["pwd", "mfa", "phr"],
   responseTypes: ["code"],
   clientAuthMethods: ["none", "client_secret_basic", "client_secret_post", "private_key_jwt", "tls_client_auth"],
@@ -133,8 +165,25 @@ const provider = new Provider(ISSUER, {
         return c && c.raw ? new crypto.X509Certificate(c.raw) : undefined;
       },
       certificateAuthorized: (ctx) => ctx.req.socket.authorized === true,
-      certificateSubjectMatches: (ctx, property, expected) =>
-        property === "tls_client_auth_subject_dn" && ctx.oidc.provider && String(ctx.req.socket.getPeerCertificate()?.subject?.CN) === expected.replace(/^CN=/, ""),
+      certificateSubjectMatches: (ctx, property, expected) => {
+        const c = ctx.req.socket.getPeerCertificate();
+        if (property === "tls_client_auth_subject_dn") return String(c?.subject?.CN) === expected.replace(/^CN=/, "");
+        if (property === "tls_client_auth_san_uri") return String(c?.subjectaltname || "").split(/,\s*/).includes(`URI:${expected}`);
+        return false;
+      },
+    },
+    deviceFlow: { enabled: true, charset: "digits", mask: "****-****" },
+    ciba: {
+      enabled: true, deliveryModes: ["poll"],
+      processLoginHint: async (ctx, hint) => Object.keys(USERS).find((u) => USERS[u].email === String(hint).toLowerCase() || u === hint),
+      verifyUserCode: async () => {},
+      validateRequestContext: async () => {},
+      // Ping shows a longer message than the spec's example limit.
+      validateBindingMessage: async (ctx, m) => { if (m && !/^[\x20-\x7E]{1,140}$/.test(m)) throw new errors.InvalidBindingMessage("binding_message must be 1-140 printable characters"); },
+      triggerAuthenticationDevice: async (ctx, request, account, client) => {
+        (PHONE[account.accountId] ??= []).push({ id: request.jti, binding: request.params?.binding_message, client: client.clientId, scope: request.scope, at: Date.now() });
+        log({ event: "ciba-push", user: account.accountId, client: client.clientId, binding: request.params?.binding_message });
+      },
     },
     resourceIndicators: {
       enabled: true,
@@ -148,20 +197,25 @@ const provider = new Provider(ISSUER, {
     },
   },
   extraTokenClaims: async (ctx, token) => {
-    const src = ctx.oidc.entities.AuthorizationCode || ctx.oidc.entities.RefreshToken;
+    const e = ctx.oidc.entities;
+    const src = e.AuthorizationCode || e.RefreshToken || e.BackchannelAuthenticationRequest || e.DeviceCode;
     const acr = ctx.oidc.teAcr || src?.acr;
-    // Exchanged tokens say how they were obtained (gty), as Ping's token-exchange tokens do.
-    return { acr, email: USERS[token.accountId]?.email, ...(["obo", "token-exchange"].includes(token.gty) ? { gty: token.gty } : {}) };
+    // Tokens say how they were obtained (gty), as Ping's token-exchange tokens do; actor tokens add act.
+    const gty = ["obo", "token-exchange"].includes(token.gty) ? token.gty : e.BackchannelAuthenticationRequest ? "ciba" : e.DeviceCode ? "device" : undefined;
+    return { acr, email: USERS[token.accountId]?.email, ...(gty ? { gty } : {}), ...(ctx.oidc.teAct ? { act: ctx.oidc.teAct } : {}) };
   },
 });
 provider.on("server_error", (ctx, e) => log({ event: "server_error", error: String(e?.stack || e) }));
-provider.on("grant.error", (ctx, e) => log({ event: "grant.error", error: e.message, desc: e.error_description }));
+provider.on("grant.error", (ctx, e) => log({ event: "grant.error", error: e.message, desc: e.error_description, detail: e.error_detail }));
 provider.on("access_token.saved", (t) => log({ event: "access_token", client: t.clientId, user: t.accountId, gty: t.gty, dpop: !!t["x5t#S256"] || !!t.jkt, mtls: !!t["x5t#S256"] }));
 
 // ---- token exchange (RFC 8693) and Entra-style on-behalf-of (jwt-bearer) ----------------------
 // Ping trusts the corporate IdP (Keycloak in the lab) as a token processor: a valid access token
 // from it, for a person Ping knows, can be exchanged for a token to one of Ping's resources.
-const kcJwks = jose.createRemoteJWKSet(new URL(`${KC_ISSUER}/protocol/openid-connect/certs`));
+const kcJwks = jose.createRemoteJWKSet(new URL(`${KC_ISSUER}/protocol/openid-connect/certs`), { cooldownDuration: 5000 });
+const brokerJwks = jose.createRemoteJWKSet(new URL(BROKER_JWKS), { cooldownDuration: 5000 });
+const PHONE = {}; // accountId -> pending CIBA requests shown on the person's phone
+const LAST_KIDS = {};
 async function exchange(ctx) {
   const p = ctx.oidc.params;
   const isObo = ctx.oidc.params.grant_type === JWTB;
@@ -177,7 +231,20 @@ async function exchange(ctx) {
   const resource = p.resource || (p.audience && `${API}/${p.audience}`) || `${API}/obo`;
   const info = RESOURCES[resource];
   if (!info) throw new errors.InvalidTarget();
-  const scope = (p.scope || info.scope).split(" ").filter((s) => info.scope.split(" ").includes(s)).join(" ");
+  let scope = (p.scope || info.scope).split(" ").filter((s) => info.scope.split(" ").includes(s)).join(" ");
+  // RFC 8693 actor token: the AI agent acting for the person. Verified against the broker's
+  // published keys; the agent's policy can only narrow what the person gets (never widen it).
+  let act;
+  if (p.actor_token) {
+    if (p.actor_token_type !== "urn:ietf:params:oauth:token-type:jwt") throw new errors.InvalidRequest("actor_token_type must be jwt");
+    let a;
+    try { ({ payload: a } = await jose.jwtVerify(p.actor_token, brokerJwks, { issuer: BROKER_ISS, audience: ISSUER, maxTokenAge: 120 })); }
+    catch (e) { throw new errors.InvalidGrant(`actor token rejected: ${e.code || e.message}`); }
+    const policy = AGENTS[a.sub];
+    if (!policy) throw new errors.InvalidGrant(`agent ${a.sub} is not registered`);
+    if (policy.clearance !== "restricted") scope = scope.split(" ").filter((x) => !x.endsWith(".restricted")).join(" ");
+    act = { sub: a.sub, iss: a.iss };
+  }
   if (!scope) throw new errors.InvalidScope("no requested scope is allowed for that resource");
 
   const dPoP = await grants.validateDpop(provider, ctx);
@@ -189,6 +256,10 @@ async function exchange(ctx) {
   ctx.oidc.entity("Grant", grant);
   ctx.oidc.entity("Account", await findAccount(ctx, accountId));
   ctx.oidc.teAcr = ACR_RANK[claims.acr] ? claims.acr : "pwd"; // the corporate IdP's acr "1" = a password sign-in
+  ctx.oidc.teAct = act;
+  // Test-only record of which keys the broker signed with (KMS rotation check).
+  const kidOf = (t) => { try { return jose.decodeProtectedHeader(t).kid; } catch { return undefined; } };
+  LAST_KIDS[ctx.oidc.client.clientId] = { assertion: kidOf(ctx.oidc.body?.client_assertion), actor: kidOf(p.actor_token), at: Date.now() };
   const token = new provider.AccessToken({ accountId, client: ctx.oidc.client, grantId: grant.jti, gty: isObo ? "obo" : "token-exchange" });
   token.resourceServer = new provider.ResourceServer(resource, info);
   token.scope = scope;
@@ -199,10 +270,14 @@ async function exchange(ctx) {
   const accessToken = await token.save();
   ctx.body = { ...grants.buildTokenResponse(provider, { accessToken, tokenType: token.tokenType, expiresIn: token.expiration, scope: token.scope }),
     issued_token_type: "urn:ietf:params:oauth:token-type:access_token" };
-  log({ event: isObo ? "obo" : "token-exchange", user: accountId, resource, client: ctx.oidc.client.clientId });
+  log({ event: isObo ? "obo" : "token-exchange", user: accountId, resource, client: ctx.oidc.client.clientId, act: act?.sub, scope });
 }
 provider.registerGrantType(TE, exchange, ["audience", "resource", "scope", "requested_token_type", "subject_token", "subject_token_type", "actor_token", "actor_token_type"], ["audience", "resource"]);
 provider.registerGrantType(JWTB, exchange, ["assertion", "scope", "resource", "requested_token_use"]);
+
+// Validate the static clients at startup (oidc-provider only reports a bad one as invalid_client later).
+for (const id of ["broker-best", "broker-mtls", "broker-classic", "broker-agent", "broker-spiffe", "broker-public", "spa"])
+  provider.Client.find(id).catch((e) => log({ event: "client-invalid", id, why: e.error_description || e.message }));
 
 // ---- sign-in pages (Ping-style policies: password, then TOTP or passkey when acr asks) ----------
 const app = express();
@@ -317,7 +392,39 @@ app.post("/interaction/:uid/webauthn/verify", json, async (req, res) => {
     res.json({ ok: true });
   } catch (e) { res.json({ ok: false, error: e.message }); }
 });
-// Test-only: forget a person's passkeys / end sessions.
+// ---- the person's phone (PingID-style push app), for CIBA ------------------------------------------
+// The "app" signs in as the person (Basic, their Ping password) and sees only their own requests.
+const phoneUser = (req) => {
+  const [u, pw] = Buffer.from(String(req.headers.authorization || "").replace(/^Basic\s+/i, ""), "base64").toString().split(":");
+  return USERS[u]?.password === pw ? u : null;
+};
+app.get("/mobile/pending", (req, res) => {
+  const u = phoneUser(req);
+  if (!u) return res.status(401).json({ error: "unauthorized" });
+  res.json({ requests: (PHONE[u] || []).map(({ id, binding, client, at }) => ({ id, binding, client, at })) });
+});
+app.post("/mobile/:decision(approve|deny)/:id", async (req, res, n) => {
+  try {
+    const u = phoneUser(req);
+    if (!u) return res.status(401).json({ error: "unauthorized" });
+    const i = (PHONE[u] || []).findIndex((r) => r.id === req.params.id);
+    if (i < 0) return res.status(404).json({ error: "no such request" });
+    const [r] = PHONE[u].splice(i, 1);
+    const request = await provider.BackchannelAuthenticationRequest.find(r.id);
+    if (!request) return res.status(410).json({ error: "expired" });
+    if (req.params.decision === "deny") await provider.backchannelResult(request, new errors.AccessDenied("the person declined on their phone"));
+    else {
+      const grant = new provider.Grant({ accountId: u, clientId: request.clientId });
+      grant.addOIDCScope([...request.scopes].filter((s) => ["openid", "email", "offline_access", "profile"].includes(s)).join(" ") || "openid");
+      grant.addOIDCClaims(["email"]);
+      if (request.resource) for (const ind of [request.resource].flat()) grant.addResourceScope(ind, RESOURCES[ind]?.scope ?? "");
+      await grant.save();
+      await provider.backchannelResult(request, grant, { acr: "mfa", amr: ["mfa", "swk"], authTime: Math.floor(Date.now() / 1000) });
+    }
+    log({ event: "ciba-answer", user: u, decision: req.params.decision, binding: r.binding });
+    res.json({ ok: true });
+  } catch (e) { n(e); }
+});
 app.use(provider.callback());
 https.createServer({ ...tlsOpts, requestCert: true, rejectUnauthorized: false }, app).listen(9031, () => log({ event: "listening", what: "authorization server", port: 9031 }));
 
@@ -361,14 +468,37 @@ api.use((req, res, n) => {
   n();
 });
 const DATA = { alice: ["Fleet plan 2027", "Restricted: incident review"], bob: ["Fleet plan 2027"] };
-for (const [path, opts] of [["records", {}], ["classic", {}], ["stepup", { acr: "phr" }], ["mtls", {}], ["obo", {}], ["spa", {}]]) {
+api.get("/debug/kids", (req, res) => res.json(LAST_KIDS)); // test-only
+// The agent API grants the intersection: what the person may see AND what the acting agent may see.
+api.get("/agent/:op(search|item)/:id?", async (req, res) => {
+  const a = await authorize(req, `${API}/agent`);
+  if (a.status) return res.status(a.status).set("www-authenticate", a.www).json({ error: "unauthorized" });
+  const p = a.payload, act = p.act?.sub;
+  if (act && !AGENTS[act]) return res.status(403).json({ error: `agent ${act} not permitted` });
+  const agentSees = (t) => !act || !/^Restricted/.test(t) || AGENTS[act].clearance === "restricted";
+  const rows = (DATA[p.sub] || []).map((t, i) => ({ t, id: `AGENT-${i + 1}` })).filter((r) => agentSees(r.t));
+  const bound = p.cnf?.jkt ? "dpop" : p.cnf?.["x5t#S256"] ? "mtls" : "bearer";
+  const tag = `[agent-api; as ${p.sub}; act=${act ?? "none"}; gty=${p.gty ?? "code"}; bound=${bound}; scope=${p.scope}]`;
+  log({ event: "api", path: "agent", sub: p.sub, act, scope: p.scope });
+  if (req.params.op === "search") return res.json({ results: rows.filter((r) => r.t.toLowerCase().includes(String(req.query.q || "").toLowerCase())).map((r) => ({ id: r.id, title: `${r.t} ${tag}` })) });
+  // Look the record up among the person's own (the person's entitlement), then apply the scope rule, then the
+  // agent's clearance. Restricted records need an extra scope (RFC 6750 insufficient_scope says which); an agent
+  // without clearance never gets that scope from the token endpoint, so it stops there.
+  const r = (DATA[p.sub] || []).map((t, i) => ({ t, id: `AGENT-${i + 1}` })).find((x) => x.id === req.params.id);
+  if (!r) return res.status(404).json({ error: "not found" });
+  if (/^Restricted/.test(r.t) && !String(p.scope).split(" ").includes("agent.restricted"))
+    return res.status(403).set("www-authenticate", `Bearer error="insufficient_scope", error_description="restricted record", scope="agent.read agent.restricted"`).json({ error: "insufficient_scope" });
+  if (!agentSees(r.t)) return res.status(404).json({ error: "not found" });
+  res.json({ id: r.id, title: r.t, body: `Detail of ${r.t} for ${p.sub} ${tag}` });
+});
+for (const [path, opts] of [["records", {}], ["classic", {}], ["stepup", { acr: "phr" }], ["mtls", {}], ["obo", {}], ["spa", {}], ["svid", {}]]) {
   const resource = `${API}/${path}`;
   api.get(`/${path}/search`, async (req, res) => {
     const a = await authorize(req, resource, opts);
     log({ event: "api", path, ok: !a.status, sub: a.payload?.sub, acr: a.payload?.acr, gty: a.payload?.gty, why: a.www });
     if (a.status) return res.status(a.status).set("www-authenticate", a.www).json({ error: "unauthorized" });
     const rows = (DATA[a.payload.sub] || []).filter((t) => t.toLowerCase().includes(String(req.query.q || "").toLowerCase()));
-    const bound = a.payload.cnf?.jkt ? "dpop" : a.payload.cnf?.["x5t#S256"] ? "mtls" : "bearer";
+    const bound = a.payload.cnf?.jkt ? "dpop" : a.payload.cnf?.["x5t#S256"] ? `mtls:${a.payload.cnf["x5t#S256"].slice(0, 8)}` : "bearer";
     res.json({ results: rows.map((t, i) => ({ id: `${path.toUpperCase()}-${i + 1}`, title: `${t} [${path}; as ${a.payload.sub}; acr=${a.payload.acr}; bound=${bound}; gty=${a.payload.gty ?? "code"}; iat=${a.payload.iat}]` })) });
   });
   api.get(`/${path}/item/:id`, async (req, res) => {

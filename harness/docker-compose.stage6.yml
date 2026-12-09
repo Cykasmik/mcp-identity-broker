@@ -1,0 +1,67 @@
+# Stage 6: agents, MCP authorization, approvals, CIBA, gateways, proxy chains, PKI revocation, KMS.
+# Layer on stages 4 and 5:
+#   COMPOSE_FILE=docker-compose.yml:docker-compose.stage4.yml:docker-compose.stage5.yml:docker-compose.stage6.yml
+services:
+  broker:
+    restart: on-failure
+    environment:
+      APPS_CONFIG: /config/apps.stage6.yaml
+      VAULT_STORE: /out/vault6.json
+      BROKER_VAULT_KEY: ""
+      BROKER_VAULT_KMS: vault-transit:broker-vault
+      VAULT_ADDR: http://vault.internal.test:8200
+      VAULT_ROLE_ID: broker-role-NOT-SECRET
+      VAULT_SECRET_ID: broker-secret-id-NOT-SECRET
+      BROKER_RESOURCE: https://broker.lab.test/mcp
+      BROKER_REQUIRED_SCOPES: mcp-tools
+      JWKS_COOLDOWN_SEC: "5"
+      JWKS_PUBLISH_LEAD_SEC: "65"
+      OLD_CLIENT_SECRET: old-client-secret-NOT-REAL
+      CHAIN_PROXY_USER: broker-svc
+      CHAIN_PROXY_PASS: proxy-pw-NOT-SECRET
+    volumes:
+      - ./apps.stage6.yaml:/config/apps.stage6.yaml:ro
+      - ./certs:/certs:ro
+      - ./out/svid:/run/svid:ro
+  vault:
+    image: hashicorp/vault:1.18
+    command: server -dev -dev-root-token-id=lab-root-NOT-SECRET -dev-listen-address=0.0.0.0:8200
+    environment: { SKIP_SETCAP: "true" }
+    networks: { lab: { aliases: [vault.internal.test] } }
+  pki:
+    build: { context: ./sim-pki-svc }
+    volumes: ["./certs:/certs:ro", "./certs/crl:/www/crl:ro"]
+    networks: { lab: { aliases: [pki.internal.test, ocsp.internal.test] } }
+  gateway:
+    build: { context: ./sim-gateway }
+    environment: { ROLE: gateway, NODE_EXTRA_CA_CERTS: /certs/ca.crt }
+    volumes: ["./certs:/certs:ro"]
+    networks: { lab: { aliases: [tlsgw.internal.test, pa.internal.test, revoked.internal.test] }, gwnet: { aliases: [pa.internal.test] } }
+  gwbackend:
+    build: { context: ./sim-gateway }
+    environment: { ROLE: backend, NODE_EXTRA_CA_CERTS: /certs/ca.crt }
+    volumes: ["./certs:/certs:ro"]
+    networks: { gwnet: { aliases: [gwbackend.internal.test] } }
+  legacy:
+    networks: { lab: { aliases: [basic.internal.test, digest.internal.test, formlogin.internal.test, handshake.internal.test, oldauth.internal.test] } }
+  # Two corporate proxies in a row: the broker authenticates to proxy-a, which tunnels through proxy-b
+  # (with its own credentials) into a network only proxy-b reaches.
+  proxy-a:
+    build: { context: ./sim-legacy }
+    environment: { ROLE: proxy, NAME: proxy-a, PARENT: "http://proxy-b.internal.test:3128", PARENT_AUTH: "proxy-a:hop-pw-NOT-SECRET" }
+    volumes: ["./certs:/certs:ro"]
+    networks: { lab: { aliases: [proxy-a.internal.test] }, hop: {} }
+  proxy-b:
+    build: { context: ./sim-legacy }
+    environment: { ROLE: proxy, NAME: proxy-b, PROXY_AUTH: "proxy-a:hop-pw-NOT-SECRET" }
+    volumes: ["./certs:/certs:ro"]
+    networks: { hop: { aliases: [proxy-b.internal.test] }, dmz2: {} }
+  chained:
+    build: { context: ./sim-legacy }
+    environment: { ROLE: chained }
+    volumes: ["./certs:/certs:ro"]
+    networks: { dmz2: { aliases: [chained.internal.test] } }
+networks:
+  gwnet: { internal: true }
+  hop: { internal: true }
+  dmz2: { internal: true }
