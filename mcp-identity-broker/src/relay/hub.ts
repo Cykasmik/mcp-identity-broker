@@ -3,156 +3,175 @@ import type { Server } from "node:http";
 import { WebSocketServer, type WebSocket } from "ws";
 
 /**
- * The relay hub lets the broker borrow the user's browser.
+ * The relay hub borrows the person's own browser. MCP tool calls run server-side, so for apps
+ * that only trust the person's browser (client certificate, SSO session, Windows login) the
+ * broker parks the call and pushes it down a WebSocket to that person's LibreChat tab, which
+ * makes the request itself (directly, or through the broker extension when installed).
  *
- * LibreChat runs MCP tool calls server-side, so the browser is not in the loop
- * by default. For apps that authenticate with the user's Entrust browser cert,
- * the broker cannot present that cert itself. So it PARKS the call and pushes
- * it down a WebSocket to the user's own LibreChat tab, which does the fetch()
- * with credentials:'include' — their cert is presented by the TLS layer — and
- * posts the response back. The user's machine makes the call, exactly as when
- * they browse the app directly.
- *
- * CORS caveat: for the page's JS to READ the response, the app must allow the
- * LibreChat origin. If it does not, the browser reports a network error, which
- * surfaces here as a RelayError so the caller can degrade gracefully.
+ * Every socket is bound to the identity its token proves, so a call can only ever be sent to
+ * the browser of the person who made it.
  */
 
 export interface RelayRequest {
   url: string;
-  method: "GET";
+  method: "GET" | "POST";
   headers?: Record<string, string>;
+  body?: string;
+  via: "auto" | "page" | "extension";
+  auditHeader?: string;      // header name to add; the agent drops it automatically if it trips CORS
+  sessionRefresh?: boolean;  // extension: re-run SSO in a background tab once on login_required
+  loginUrl?: string;
+  maxBytes: number;
+  timeoutMs: number;
 }
 
 export interface RelayResponse {
   status: number;
-  body: string;
-  contentType?: string;
+  headers: Record<string, string>;
+  text?: string;
+  base64?: string;
+  bytes: number;
+  finalUrl?: string;
+  truncated?: boolean;
+  via: "page" | "extension";
+  auditHeaderDropped?: boolean;
+  sessionRefreshed?: boolean;
 }
 
+export type RelayErrorKind =
+  | "offline" | "timeout" | "cors" | "unreachable" | "mixed_content" | "login_required"
+  | "extension_missing" | "too_large" | "blocked_host" | "network";
+
 export class RelayError extends Error {
-  constructor(
-    message: string,
-    readonly kind: "offline" | "timeout" | "cors" | "http",
-  ) {
+  constructor(message: string, readonly kind: RelayErrorKind, readonly detail?: Record<string, unknown>) {
     super(message);
   }
 }
 
-interface Pending {
-  resolve: (r: RelayResponse) => void;
-  reject: (e: RelayError) => void;
-  timer: NodeJS.Timeout;
+export interface ConsentApp { name: string; title: string; baseUrl: string; access: string }
+export interface ConsentHandlers {
+  decide(user: string, app: string, allow: boolean, days?: number): void;
+  revoke(user: string, app: string): void;
+  state(user: string): unknown;
 }
 
+interface Peer { ws: WebSocket; extension: null | { version: string; hosts: string[] } }
+interface Pending { resolve: (r: RelayResponse) => void; reject: (e: RelayError) => void; timer: NodeJS.Timeout; user: string }
+
+type VerifyUser = (token: string | undefined) => Promise<string | null> | string | null;
+
 export class RelayHub {
-  // userId -> live sockets (a user may have several tabs open)
-  private readonly sockets = new Map<string, Set<WebSocket>>();
+  private readonly peers = new Map<string, Set<Peer>>();
   private readonly pending = new Map<string, Pending>();
+  private consent?: ConsentHandlers;
 
   constructor(private readonly timeoutMs: number) {}
 
-  /** Attach a /relay WebSocket endpoint to an existing HTTP server. */
-  attach(server: Server, path: string, verify: VerifyUser): void {
-    const wss = new WebSocketServer({ server, path });
+  attach(server: Server, path: string, verify: VerifyUser, consent: ConsentHandlers): void {
+    this.consent = consent;
+    const wss = new WebSocketServer({ server, path, maxPayload: 60 * 1024 * 1024 });
     wss.on("connection", async (ws, req) => {
-      const userId = await resolveUser(req, verify);
-      if (!userId) {
-        ws.close(4401, "unauthorized");
-        return;
-      }
-      this.register(userId, ws);
+      // Buffer anything the page sends while the token is being verified.
+      const early: string[] = [];
+      const buffer = (raw: unknown) => early.push(String(raw));
+      ws.on("message", buffer);
+      const token = new URL(req.url ?? "", "http://x").searchParams.get("token") ?? undefined;
+      let user: string | null = null;
+      try { user = await verify(token); } catch { user = null; }
+      if (!user) { ws.close(4401, "unauthorized"); return; }
+      ws.off("message", buffer);
+      const peer: Peer = { ws, extension: null };
+      let set = this.peers.get(user);
+      if (!set) this.peers.set(user, (set = new Set()));
+      set.add(peer);
+      const onMsg = (raw: unknown) => this.onMessage(user!, peer, String(raw));
+      ws.on("message", onMsg);
+      ws.on("close", () => set!.delete(peer));
+      ws.on("error", () => set!.delete(peer));
+      for (const m of early) onMsg(m);
+      ws.send(JSON.stringify({ type: "welcome", user }));
     });
   }
 
-  private register(userId: string, ws: WebSocket): void {
-    let set = this.sockets.get(userId);
-    if (!set) this.sockets.set(userId, (set = new Set()));
-    set.add(ws);
-
-    ws.on("message", (raw) => this.onMessage(raw.toString()));
-    ws.on("close", () => set!.delete(ws));
-    ws.on("error", () => set!.delete(ws));
+  private onMessage(user: string, peer: Peer, raw: string): void {
+    let msg: any;
+    try { msg = JSON.parse(raw); } catch { return; }
+    switch (msg?.type) {
+      case "hello":
+        peer.extension = msg.extension && typeof msg.extension === "object"
+          ? { version: String(msg.extension.version ?? "?"), hosts: Array.isArray(msg.extension.hosts) ? msg.extension.hosts.map(String) : [] }
+          : null;
+        return;
+      case "result": {
+        const p = this.pending.get(msg.id);
+        if (!p || p.user !== user) return; // a result can only answer a call sent to this person
+        this.pending.delete(msg.id);
+        clearTimeout(p.timer);
+        if (msg.error) p.reject(new RelayError(String(msg.error.message ?? msg.error), (msg.error.kind ?? "network") as RelayErrorKind, msg.error.detail));
+        else p.resolve({
+          status: Number(msg.status) || 0, headers: lower(msg.headers), text: msg.text, base64: msg.base64,
+          bytes: Number(msg.bytes) || 0, finalUrl: msg.finalUrl, truncated: !!msg.truncated,
+          via: msg.via === "extension" ? "extension" : "page", auditHeaderDropped: !!msg.auditHeaderDropped,
+          sessionRefreshed: !!msg.sessionRefreshed,
+        });
+        return;
+      }
+      // Consent decisions can ONLY arrive here: from the person's own authenticated browser,
+      // never from the model or a tool call.
+      case "consent":
+        this.consent?.decide(user, String(msg.app), msg.decision === "allow", Number(msg.days) || undefined);
+        peer.ws.send(JSON.stringify({ type: "consent-state", apps: this.consent?.state(user) }));
+        return;
+      case "consent-revoke":
+        this.consent?.revoke(user, String(msg.app));
+        peer.ws.send(JSON.stringify({ type: "consent-state", apps: this.consent?.state(user) }));
+        return;
+      case "consent-list":
+        peer.ws.send(JSON.stringify({ type: "consent-state", apps: this.consent?.state(user) }));
+        return;
+    }
   }
 
-  private onMessage(raw: string): void {
-    let msg: BrowserMessage;
-    try {
-      msg = JSON.parse(raw);
-    } catch {
-      return;
-    }
-    if (msg.type !== "result") return;
-    const p = this.pending.get(msg.id);
-    if (!p) return;
-    this.pending.delete(msg.id);
-    clearTimeout(p.timer);
+  private live(user: string): Peer[] {
+    return [...(this.peers.get(user) ?? [])].filter((p) => p.ws.readyState === p.ws.OPEN).reverse();
+  }
+  isOnline(user: string): boolean { return this.live(user).length > 0; }
+  hasExtension(user: string): boolean { return this.live(user).some((p) => p.extension); }
 
-    if (msg.error) {
-      // fetch() throwing in the browser is almost always a CORS/network block.
-      p.reject(new RelayError(msg.error, "cors"));
-    } else {
-      p.resolve({
-        status: msg.status ?? 0,
-        body: msg.body ?? "",
-        contentType: msg.contentType,
-      });
-    }
+  /** Ask the person's open tab(s) to show the consent dialog. Returns false if no tab is open. */
+  requestConsent(user: string, apps: ConsentApp[]): boolean {
+    const peers = this.live(user);
+    for (const p of peers) p.ws.send(JSON.stringify({ type: "consent-request", apps }));
+    return peers.length > 0;
   }
 
-  /** Park a call and push it to one of the user's live tabs. */
-  dispatch(userId: string, request: RelayRequest): Promise<RelayResponse> {
-    const set = this.sockets.get(userId);
-    const ws = set && [...set].reverse().find((s) => s.readyState === s.OPEN);
-    if (!ws) {
-      return Promise.reject(
-        new RelayError(
-          "Your browser is not connected to the relay. Open or refresh LibreChat.",
-          "offline",
-        ),
-      );
+  dispatch(user: string, request: RelayRequest): Promise<RelayResponse> {
+    const peers = this.live(user);
+    if (!peers.length)
+      return Promise.reject(new RelayError("Your browser isn't connected to the broker. Open or refresh LibreChat, then ask again.", "offline"));
+    let peer = peers[0];
+    if (request.via === "extension") {
+      const withExt = peers.find((p) => p.extension);
+      if (!withExt) return Promise.reject(new RelayError("This app needs the broker browser extension, which isn't installed or active in your browser.", "extension_missing"));
+      peer = withExt;
+    } else if (request.via === "auto") {
+      peer = peers.find((p) => p.extension) ?? peers[0];
     }
-
     const id = randomUUID();
     const promise = new Promise<RelayResponse>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
-        reject(new RelayError("Relay timed out waiting for the browser.", "timeout"));
-      }, this.timeoutMs);
-      this.pending.set(id, { resolve, reject, timer });
+        reject(new RelayError("Your browser didn't answer in time (the app may be slow, or a certificate/PIN prompt is waiting).", "timeout"));
+      }, Math.max(request.timeoutMs + 5000, this.timeoutMs));
+      this.pending.set(id, { resolve, reject, timer, user });
     });
-
-    ws.send(JSON.stringify({ type: "fetch", id, request } satisfies ServerMessage));
+    peer.ws.send(JSON.stringify({ type: "fetch", id, request }));
     return promise;
   }
-
-  isOnline(userId: string): boolean {
-    const set = this.sockets.get(userId);
-    return !!set && [...set].some((s) => s.readyState === s.OPEN);
-  }
 }
 
-type VerifyUser = (token: string | undefined) => Promise<string | null> | string | null;
-
-async function resolveUser(
-  req: { url?: string; headers: Record<string, unknown> },
-  verify: VerifyUser,
-): Promise<string | null> {
-  // No unauthenticated fallback: the socket is bound to whoever the token proves.
-  const token = new URL(req.url ?? "", "http://x").searchParams.get("token") ?? undefined;
-  try {
-    return await verify(token);
-  } catch {
-    return null;
-  }
+function lower(h: unknown): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (h && typeof h === "object") for (const [k, v] of Object.entries(h)) out[k.toLowerCase()] = String(v);
+  return out;
 }
-
-type ServerMessage = { type: "fetch"; id: string; request: RelayRequest };
-type BrowserMessage = {
-  type: "result";
-  id: string;
-  status?: number;
-  body?: string;
-  contentType?: string;
-  error?: string;
-};

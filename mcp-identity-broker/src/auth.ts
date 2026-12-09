@@ -13,7 +13,8 @@ export interface Identity {
 }
 
 const ISSUER = process.env.OIDC_ISSUER;             // e.g. https://sso.example/realms/lab
-const CLIENT = process.env.OIDC_CLIENT_ID;          // LibreChat's client id (checked as azp/aud)
+// LibreChat's client id(s), checked as azp/aud. Comma-separated, for estates with several front ends.
+const CLIENTS = (process.env.OIDC_CLIENT_ID ?? "").split(",").map((s) => s.trim()).filter(Boolean);
 const LC_SECRET = process.env.JWT_SECRET;           // LibreChat's session-token secret (relay only)
 const SKEW = 30;
 
@@ -58,7 +59,7 @@ export async function verifyOidc(token: string | undefined): Promise<Identity | 
   const p = t.payload;
   if (p.iss !== ISSUER || !timeOk(p)) return null;
   const aud = Array.isArray(p.aud) ? p.aud : [p.aud];
-  if (CLIENT && p.azp !== CLIENT && !aud.includes(CLIENT)) return null;
+  if (CLIENTS.length && !CLIENTS.includes(p.azp) && !aud.some((a: unknown) => CLIENTS.includes(String(a)))) return null;
   const k = await jwk(t.header.kid).catch(() => null);
   if (!k || k.kty !== "RSA") return null;
   if (!rsaVerify("RSA-SHA256", Buffer.from(t.signingInput), createPublicKey({ key: k, format: "jwk" }), t.sig)) return null;

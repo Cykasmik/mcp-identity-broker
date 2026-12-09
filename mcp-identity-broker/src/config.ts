@@ -1,38 +1,127 @@
 import { readFileSync } from "node:fs";
 import { parse } from "yaml";
+import { z } from "zod";
 
-export type Strategy = "confluence-pat" | "pki-relay";
+/**
+ * apps.yaml schema. Everything app-specific lives here so one generic adapter can
+ * serve many badly-behaved systems. Unknown keys are rejected so typos fail loudly
+ * at startup instead of silently at 2am.
+ */
 
-export interface Endpoint {
-  path: string;
-  method?: "GET";
-  cqlTemplate?: string;
-  limit?: number;
-}
+const FieldPath = z.string(); // "a.b.c", alternatives "x|y", "@attr" for HTML attributes
 
-export interface AppConfig {
-  strategy: Strategy;
-  baseUrl: string;
-  patHeader?: string;
-  search: Endpoint;
-  fetch: Endpoint;
-}
+const Mapping = z
+  .object({
+    list: FieldPath.optional(),          // JSON/XML path to the result array, or CSS selector for HTML rows
+    id: FieldPath.optional(),
+    title: FieldPath.optional(),
+    url: FieldPath.optional(),
+    snippet: FieldPath.optional(),
+    content: FieldPath.optional(),       // fetch: path to the main body; "*" = whole document
+    contentFormat: z.enum(["text", "html"]).optional(), // treat `content` as HTML and convert to text
+    stripHighlights: z.boolean().optional(),            // remove @@@hl@@@ style search highlight markers
+  })
+  .strict();
 
-export interface BrokerConfig {
-  apps: Record<string, AppConfig>;
-  relay: { timeoutMs: number };
-}
+const Paging = z
+  .object({
+    param: z.string().optional(),        // query parameter to increment, e.g. "page" or "start"
+    start: z.number().int().default(1),
+    step: z.number().int().default(1),   // 1 for page numbers, page size for offsets
+    next: FieldPath.optional(),          // or: path to a "next page" link in the response
+    maxPages: z.number().int().min(1).max(20).default(3),
+  })
+  .strict();
+
+const Endpoint = z
+  .object({
+    path: z.string(),                    // may contain {query} {id} {cql} {page}
+    method: z.enum(["GET", "POST"]).default("GET"),
+    // A POST is only allowed when the endpoint is declared read-only (searches over POST, SOAP, GraphQL queries).
+    readOnly: z.boolean().optional(),
+    body: z.string().optional(),         // template; {query} is JSON-escaped for JSON bodies, XML-escaped for XML
+    contentType: z.string().optional(),
+    headers: z.record(z.string()).optional(),
+    format: z.enum(["auto", "json", "xml", "html", "text", "pdf"]).default("auto"),
+    cqlTemplate: z.string().optional(),  // Confluence: CQL with {query}; exposed to the path as {cql}
+    limit: z.number().int().min(1).max(100).optional(),
+    response: Mapping.optional(),
+    paging: Paging.optional(),
+  })
+  .strict()
+  .refine((e) => e.method === "GET" || e.readOnly === true, {
+    message: "POST endpoints must be declared `readOnly: true` (the broker never writes)",
+  });
+
+const Token = z
+  .object({
+    from: z.string(),                    // request header LibreChat fills with the user's token (customUserVars)
+    header: z.string().default("Authorization"),
+    prefix: z.string().default("Bearer "),
+  })
+  .strict();
+
+const App = z
+  .object({
+    title: z.string().optional(),        // human name shown in the consent dialog
+    strategy: z.enum(["user-token", "confluence-pat", "pki-relay", "browser"]),
+    baseUrl: z.string().url(),
+    // user-token: where the user's own token comes from and how to send it
+    token: Token.optional(),
+    patHeader: z.string().optional(),    // legacy confluence-pat shorthand for token.from
+    // pki-relay: which browser transport to use
+    relay: z.enum(["auto", "page", "extension"]).default("auto"),
+    auditHeader: z.boolean().default(true), // send X-Acting-Via; dropped automatically if it trips CORS
+    sessionRefresh: z.boolean().default(true), // extension: silently re-run SSO in a background tab once
+    loginUrl: z.string().optional(),     // page that triggers the app's SSO (defaults to baseUrl)
+    timeoutMs: z.number().int().min(1000).max(120000).default(15000),
+    maxBytes: z.number().int().min(1024).max(50_000_000).default(5_000_000),
+    maxHits: z.number().int().min(1).max(100).default(20),
+    search: Endpoint.optional(),
+    fetch: Endpoint,
+  })
+  .strict();
+
+const Config = z
+  .object({
+    apps: z.record(App),
+    relay: z.object({ timeoutMs: z.number().int().default(20000) }).strict().default({ timeoutMs: 20000 }),
+    consent: z
+      .object({
+        required: z.boolean().default(true),
+        days: z.number().int().min(1).max(365).default(30),
+        store: z.string().default("data/grants.json"),
+      })
+      .strict()
+      .default({}),
+  })
+  .strict();
+
+export type AppConfig = z.infer<typeof App> & { name: string };
+export type EndpointConfig = z.infer<typeof Endpoint>;
+export type MappingConfig = z.infer<typeof Mapping>;
+export type BrokerConfig = Omit<z.infer<typeof Config>, "apps"> & { apps: Record<string, AppConfig> };
 
 export function loadConfig(path = "apps.yaml"): BrokerConfig {
-  const cfg = parse(readFileSync(path, "utf8")) as BrokerConfig;
-  if (!cfg.apps) throw new Error("apps.yaml: missing 'apps'");
-  cfg.relay ??= { timeoutMs: 20000 };
-  return cfg;
+  const raw = parse(readFileSync(path, "utf8"));
+  const res = Config.safeParse(raw);
+  if (!res.success) {
+    const lines = res.error.issues.map((i) => `  ${i.path.join(".")}: ${i.message}`);
+    throw new Error(`${path} is invalid:\n${lines.join("\n")}`);
+  }
+  const apps: Record<string, AppConfig> = {};
+  for (const [name, a] of Object.entries(res.data.apps)) {
+    const app = { ...a, name } as AppConfig;
+    if (app.strategy === "confluence-pat") {
+      app.strategy = "user-token";
+      app.token ??= { from: app.patHeader ?? "X-Confluence-PAT", header: "Authorization", prefix: "Bearer " };
+    }
+    if (app.strategy === "browser") app.strategy = "pki-relay";
+    if (app.strategy === "user-token" && !app.token) throw new Error(`${path}: app '${name}' uses user-token but has no token: { from: <header> }`);
+    app.baseUrl = app.baseUrl.replace(/\/+$/, "");
+    apps[name] = app;
+  }
+  return { ...res.data, apps };
 }
 
-/** Fill {placeholders} in a path/template from a values map, URL-encoding each value. */
-export function fill(template: string, values: Record<string, string>): string {
-  return template.replace(/\{(\w+)\}/g, (_, k) =>
-    encodeURIComponent(values[k] ?? ""),
-  );
-}
+export const isRelay = (a: AppConfig) => a.strategy === "pki-relay";
