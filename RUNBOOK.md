@@ -78,7 +78,12 @@ cp -r deploy/base <OVERLAY_DIR>/broker-base
 
 `apps.yaml` lists the apps the broker can read for people. Create `<OVERLAY_DIR>/broker-apps.yaml`.
 
-- If the human gave you app details, write them using the reference in
+- **First, check the apps with appcheck** (in the `appcheck/` folder, or
+  [Cykasmik/appcheck](https://github.com/Cykasmik/appcheck)). Follow its
+  [RUNBOOK.md](https://github.com/Cykasmik/appcheck/blob/main/RUNBOOK.md). A person with access to
+  the apps runs it with their own certificate. It writes `apps.draft-<time>.yaml`: copy the entries
+  for the apps it marked usable into `broker-apps.yaml`, and add `publicUrl` and `relay` as below.
+- If the human gave you app details another way, write them using the reference in
   [`mcp-identity-broker/README.md`](mcp-identity-broker/README.md#appsyaml-reference).
 - If not, start with the placeholder from `broker-base/apps.yaml` and change only the two hostnames:
 

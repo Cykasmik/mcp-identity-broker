@@ -26,6 +26,7 @@ output to the human.
 | `mcp-identity-broker/README.md` | Full reference: env variables, `apps.yaml` keys, sign-in methods |
 | `mcp-identity-broker/librechat.yaml.example` | LibreChat `mcpServers` entry with agents and per-user tokens |
 | `deploy/base/` | Kustomize base the runbook copies into LibreChat's overlay |
+| `appcheck/` | Submodule: checks which apps the broker can read. Its own RUNBOOK.md; use before writing `apps.yaml` |
 | `harness/` | Simulated test lab (Docker). Not needed for a deploy |
 
 ## Working on the code
