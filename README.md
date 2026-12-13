@@ -83,6 +83,10 @@ Everything below ran against **simulated** paid and internal systems: a stand-in
 - **CIBA** is poll mode only. **OCSP** is checked by gateways, not by the broker itself (the broker uses CRLs).
 - **Not implemented:** SAML 2.0 bearer assertions (RFC 7522), thick clients (SAP GUI, 3270, Citrix), write operations.
 
+## Deploying
+
+To deploy next to LibreChat on OpenShift, follow [RUNBOOK.md](RUNBOOK.md): numbered steps, each with a check, plus a troubleshooting table. AI agents start from [AGENTS.md](AGENTS.md).
+
 ## Quick start (simulated environment)
 
 Needs Docker with Compose, about 8 GB of free RAM, and internet access for the first image pulls.
