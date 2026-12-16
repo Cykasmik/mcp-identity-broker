@@ -15,7 +15,7 @@
     "express": "^4.19.2",
     "fast-xml-parser": "^5.12.1",
     "jose": "^6.0.0",
-    "node-html-parser": "^9.0.17",
+    "node-html-parser": "^9.0.20",
     "openid-client": "^6.8.1",
     "undici": "^7.16.0",
     "unpdf": "^3.0.0",
